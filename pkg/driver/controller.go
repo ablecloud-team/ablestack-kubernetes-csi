@@ -397,7 +397,7 @@ func snapshotReceipt(snapshot *cloud.Snapshot) (*csi.Snapshot, error) {
 	}
 	return &csi.Snapshot{SnapshotId: snapshot.ID, SourceVolumeId: snapshot.VolumeID,
 		SizeBytes: snapshot.Size, CreationTime: timestamppb.New(t),
-		ReadyToUse: snapshot.State == "BackedUp" || snapshot.State == "CreatedOnPrimary"}, nil
+		ReadyToUse: snapshot.State == "BackedUp"}, nil
 }
 
 func (cs *controllerServer) ListSnapshots(ctx context.Context, req *csi.ListSnapshotsRequest) (*csi.ListSnapshotsResponse, error) {
