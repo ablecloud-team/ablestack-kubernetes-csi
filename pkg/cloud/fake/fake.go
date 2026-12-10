@@ -159,12 +159,18 @@ func (f *fakeConnector) ExpandVolume(_ context.Context, volumeID string, newSize
 	return cloud.ErrNotFound
 }
 
-func (f *fakeConnector) CreateVolumeFromSnapshot(_ context.Context, zoneID, name, _, _ string, sizeInGB int64) (*cloud.Volume, error) {
+func (f *fakeConnector) CreateVolumeFromSnapshot(_ context.Context, zoneID, name, _, snapshotID string) (*cloud.Volume, error) {
+	snapshot, err := f.GetSnapshotByID(context.Background(), snapshotID)
+	if err != nil {
+		return nil, err
+	}
 	vol := &cloud.Volume{
 		ID:             "fake-vol-from-snap-" + name,
 		Name:           name,
-		Size:           util.GigaBytesToBytes(sizeInGB),
-		DiskOfferingID: "fake-disk-offering",
+		State:          "Ready",
+		SnapshotID:     snapshotID,
+		Size:           snapshot.Size,
+		DiskOfferingID: snapshot.DiskOfferingID,
 		ZoneID:         zoneID,
 	}
 	f.volumesByID[vol.ID] = *vol
@@ -192,14 +198,15 @@ func (f *fakeConnector) CreateSnapshot(_ context.Context, volumeID, name string)
 	}
 	id, _ := uuid.GenerateUUID()
 	newSnap := &cloud.Snapshot{
-		Size:      volume.Size,
-		State:     "BackedUp",
-		ID:        id,
-		Name:      name,
-		DomainID:  "fake-domain",
-		ZoneID:    zoneID,
-		VolumeID:  volumeID,
-		CreatedAt: "2025-07-07T16:13:06-0700",
+		Size:           volume.Size,
+		State:          "BackedUp",
+		ID:             id,
+		Name:           name,
+		DomainID:       "fake-domain",
+		ZoneID:         zoneID,
+		VolumeID:       volumeID,
+		DiskOfferingID: volume.DiskOfferingID,
+		CreatedAt:      "2025-07-07T16:13:06-0700",
 	}
 	f.snapshotsByID[newSnap.ID] = newSnap
 	f.snapshotsByName[name] = append(f.snapshotsByName[name], newSnap)
@@ -280,16 +287,5 @@ func (f *fakeConnector) DeleteSnapshot(_ context.Context, snapshotID string) err
 		}
 	}
 
-	return nil
-}
-
-func (f *fakeConnector) MarkVolumeSnapshotSource(_ context.Context, volumeID, snapshotID string) error {
-	v, ok := f.volumesByID[volumeID]
-	if !ok {
-		return cloud.ErrNotFound
-	}
-	v.SnapshotID = snapshotID
-	f.volumesByID[volumeID] = v
-	f.volumesByName[v.Name] = v
 	return nil
 }

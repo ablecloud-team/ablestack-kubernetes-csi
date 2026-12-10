@@ -46,8 +46,7 @@ type Interface interface {
 	DetachVolume(ctx context.Context, volumeID string) error
 	ExpandVolume(ctx context.Context, volumeID string, newSizeInGB int64) error
 
-	MarkVolumeSnapshotSource(ctx context.Context, volumeID, snapshotID string) error
-	CreateVolumeFromSnapshot(ctx context.Context, zoneID, name, projectID, snapshotID string, sizeInGB int64) (*Volume, error)
+	CreateVolumeFromSnapshot(ctx context.Context, zoneID, name, projectID, snapshotID string) (*Volume, error)
 	GetSnapshotByID(ctx context.Context, snapshotID string) (*Snapshot, error)
 	GetSnapshotByName(ctx context.Context, name string) (*Snapshot, error)
 	CreateSnapshot(ctx context.Context, volumeID, name string) (*Snapshot, error)
@@ -85,8 +84,9 @@ type Snapshot struct {
 	ProjectID string
 	ZoneID    string
 
-	VolumeID  string
-	CreatedAt string
+	VolumeID       string
+	CreatedAt      string
+	DiskOfferingID string
 }
 
 // VM represents a CloudStack Virtual Machine.

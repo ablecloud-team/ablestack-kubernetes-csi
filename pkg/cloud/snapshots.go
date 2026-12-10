@@ -21,8 +21,11 @@ package cloud
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"strings"
 
+	"github.com/ablecloud-team/ablestack-mold-go/v2/cloudstack"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"k8s.io/klog/v2"
@@ -34,13 +37,25 @@ func (c *client) GetSnapshotByID(ctx context.Context, snapshotID string) (*Snaps
 		"id": snapshotID,
 	})
 
-	p := c.Snapshot.NewListSnapshotsParams()
-	p.SetId(snapshotID)
-	if c.projectID != "" {
-		p.SetProjectid(c.projectID)
+	// Reuse Mold's restore contract. The generated SDK does not yet expose
+	// snapshotcontext, so use its signed custom request for this lookup.
+	type snapshotRequester interface {
+		CustomRequest(string, *cloudstack.CustomServiceParams, interface{}) error
 	}
-	result, err := c.Snapshot.ListSnapshots(p)
-	if err != nil {
+	requester, ok := c.Custom.(snapshotRequester)
+	if !ok {
+		return nil, errors.New("Mold custom snapshot request is unavailable")
+	}
+	p := &cloudstack.CustomServiceParams{}
+	p.SetParam("id", snapshotID)
+	p.SetParam("includesnapshotcontext", true)
+	if c.projectID != "" {
+		p.SetParam("projectid", c.projectID)
+	}
+	var result struct {
+		Snapshots []json.RawMessage `json:"snapshot"`
+	}
+	if err := requester.CustomRequest("listSnapshots", p, &result); err != nil {
 		return nil, err
 	}
 	if len(result.Snapshots) == 0 {
@@ -49,19 +64,33 @@ func (c *client) GetSnapshotByID(ctx context.Context, snapshotID string) (*Snaps
 	if len(result.Snapshots) != 1 {
 		return nil, ErrAlreadyExists
 	}
-	snapshot := result.Snapshots[0]
 
-	return &Snapshot{
-		ID:        snapshot.Id,
-		Name:      snapshot.Name,
-		Size:      snapshot.Virtualsize,
-		DomainID:  snapshot.Domainid,
-		ProjectID: snapshot.Projectid,
-		ZoneID:    snapshot.Zoneid,
-		VolumeID:  snapshot.Volumeid,
-		CreatedAt: snapshot.Created,
-		State:     snapshot.State,
-	}, nil
+	var snapshot cloudstack.Snapshot
+	if err := json.Unmarshal(result.Snapshots[0], &snapshot); err != nil {
+		return nil, err
+	}
+	var context struct {
+		SnapshotContext struct {
+			Restore struct {
+				Available      bool   `json:"available"`
+				DiskOfferingID string `json:"diskofferingid"`
+				Size           int64  `json:"size"`
+			} `json:"restore"`
+		} `json:"snapshotcontext"`
+	}
+	if err := json.Unmarshal(result.Snapshots[0], &context); err != nil {
+		return nil, err
+	}
+	receipt := &Snapshot{
+		ID: snapshot.Id, Name: snapshot.Name, Size: snapshot.Virtualsize,
+		DomainID: snapshot.Domainid, ProjectID: snapshot.Projectid, ZoneID: snapshot.Zoneid,
+		VolumeID: snapshot.Volumeid, CreatedAt: snapshot.Created, State: snapshot.State,
+	}
+	restore := context.SnapshotContext.Restore
+	if restore.Available && restore.Size == receipt.Size {
+		receipt.DiskOfferingID = restore.DiskOfferingID
+	}
+	return receipt, nil
 }
 
 func (c *client) CreateSnapshot(ctx context.Context, volumeID, name string) (*Snapshot, error) {
