@@ -24,6 +24,8 @@ package cloud
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/url"
 
 	"github.com/ablecloud-team/ablestack-mold-go/v2/cloudstack"
 	"k8s.io/klog/v2"
@@ -100,6 +102,17 @@ var (
 	ErrNotFound      = errors.New("not found")
 	ErrAlreadyExists = errors.New("already exists")
 )
+
+// A Mold transport error includes the signed request URL. Keep its cause
+// when returning the error to CSI without including the signed URL.
+func storageAPIError(err error) error {
+	var requestErr *url.Error
+	if errors.As(err, &requestErr) {
+		return fmt.Errorf("request to Mold API failed: %w", requestErr.Err)
+	}
+
+	return err
+}
 
 // client is the implementation of Interface.
 type client struct {

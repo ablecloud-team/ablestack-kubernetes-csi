@@ -684,20 +684,30 @@ func (cs *controllerServer) ControllerExpandVolume(ctx context.Context, req *csi
 	defer cs.volumeLocks.Release(volumeID)
 
 	volSizeBytes := capRange.GetRequiredBytes()
+	if volSizeBytes <= 0 {
+		return nil, status.Error(codes.InvalidArgument, "Volume capacity must be positive")
+	}
+
 	volSizeGB := util.RoundUpBytesToGB(volSizeBytes)
+	roundedSize := util.GigaBytesToBytes(volSizeGB)
 	maxVolSize := capRange.GetLimitBytes()
 
-	if maxVolSize > 0 && maxVolSize < util.GigaBytesToBytes(volSizeGB) {
+	if maxVolSize > 0 && maxVolSize < roundedSize {
 		return nil, status.Error(codes.OutOfRange, "Volume size exceeds the limit specified")
 	}
 
-	_, err := cs.connector.GetVolumeByID(ctx, volumeID)
+	vol, err := cs.connector.GetVolumeByID(ctx, volumeID)
 	if err != nil {
 		if errors.Is(err, cloud.ErrNotFound) {
 			return nil, status.Errorf(codes.NotFound, "Volume %v not found", volumeID)
 		}
 
 		return nil, status.Error(codes.Internal, fmt.Sprintf("GetVolume failed with error %v", err))
+	}
+
+	capacity := max(vol.Size, roundedSize)
+	if maxVolSize > 0 && capacity > maxVolSize {
+		return nil, status.Error(codes.OutOfRange, "Existing volume size exceeds the requested limit")
 	}
 
 	// lock out volumeID for clone and delete operation
@@ -726,7 +736,7 @@ func (cs *controllerServer) ControllerExpandVolume(ctx context.Context, req *csi
 	}
 
 	return &csi.ControllerExpandVolumeResponse{
-		CapacityBytes:         util.GigaBytesToBytes(volSizeGB),
+		CapacityBytes:         capacity,
 		NodeExpansionRequired: nodeExpansionRequired,
 	}, nil
 }

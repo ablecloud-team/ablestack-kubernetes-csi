@@ -70,7 +70,7 @@ func (c *client) GetVolumeByID(ctx context.Context, volumeID string) (*Volume, e
 			return nil, ErrNotFound
 		}
 
-		return nil, err
+		return nil, storageAPIError(err)
 	}
 
 	return mapVolume(volume), nil
@@ -88,7 +88,7 @@ func (c *client) GetVolumeByName(ctx context.Context, name string) (*Volume, err
 			return nil, ErrNotFound
 		}
 
-		return nil, err
+		return nil, storageAPIError(err)
 	}
 
 	return mapVolume(volume), nil
@@ -113,7 +113,7 @@ func (c *client) CreateVolume(ctx context.Context, diskOfferingID, zoneID, name 
 	})
 	vol, err := c.Volume.CreateVolume(p)
 	if err != nil {
-		return "", err
+		return "", storageAPIError(err)
 	}
 
 	return vol.Id, nil
@@ -131,7 +131,7 @@ func (c *client) DeleteVolume(ctx context.Context, id string) error {
 		return ErrNotFound
 	}
 
-	return err
+	return storageAPIError(err)
 }
 
 func (c *client) AttachVolume(ctx context.Context, volumeID, vmID string) (string, error) {
@@ -143,7 +143,7 @@ func (c *client) AttachVolume(ctx context.Context, volumeID, vmID string) (strin
 	})
 	r, err := c.Volume.AttachVolume(p)
 	if err != nil {
-		return "", err
+		return "", storageAPIError(err)
 	}
 
 	return strconv.FormatInt(r.Deviceid, 10), nil
@@ -158,7 +158,7 @@ func (c *client) DetachVolume(ctx context.Context, volumeID string) error {
 	})
 	_, err := c.Volume.DetachVolume(p)
 
-	return err
+	return storageAPIError(err)
 }
 
 // ExpandVolume expands the volume to new size.
@@ -166,12 +166,16 @@ func (c *client) ExpandVolume(ctx context.Context, volumeID string, newSizeInGB 
 	logger := klog.FromContext(ctx)
 	volume, _, err := c.Volume.GetVolumeByID(volumeID)
 	if err != nil {
-		return fmt.Errorf("failed to retrieve volume '%s': %w", volumeID, err)
+		return fmt.Errorf("failed to retrieve volume '%s': %w", volumeID, storageAPIError(err))
 	}
 	if volume.State != "Allocated" && volume.State != "Ready" {
 		return fmt.Errorf("volume '%s' is not in 'Allocated' or 'Ready' state to get resized", volumeID)
 	}
 	currentSize := volume.Size
+	if currentSize >= util.GigaBytesToBytes(newSizeInGB) {
+		return nil
+	}
+
 	currentSizeInGB := util.RoundUpBytesToGB(currentSize)
 	volumeName := volume.Name
 	p := c.Volume.NewResizeVolumeParams(volumeID)
@@ -187,7 +191,7 @@ func (c *client) ExpandVolume(ctx context.Context, volumeID string, newSizeInGB 
 	_, err = c.Volume.ResizeVolume(p)
 	if err != nil {
 		// Handle the error accordingly
-		return fmt.Errorf("failed to expand volume '%s': %w", volumeID, err)
+		return fmt.Errorf("failed to expand volume '%s': %w", volumeID, storageAPIError(err))
 	}
 
 	return nil
@@ -206,7 +210,7 @@ func (c *client) CreateVolumeFromSnapshot(ctx context.Context, zoneID, name, pro
 	logger.V(2).Info("Creating volume from snapshot", "name", name, "snapshotID", snapshotID, "zoneID", zoneID)
 	vol, err := c.Volume.CreateVolume(p)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create volume from snapshot %q: %w", snapshotID, err)
+		return nil, fmt.Errorf("failed to create volume from snapshot %q: %w", snapshotID, storageAPIError(err))
 	}
 
 	return mapVolume((*cloudstack.Volume)(vol)), nil

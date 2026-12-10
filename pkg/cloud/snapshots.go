@@ -56,7 +56,7 @@ func (c *client) GetSnapshotByID(ctx context.Context, snapshotID string) (*Snaps
 		Snapshots []json.RawMessage `json:"snapshot"`
 	}
 	if err := requester.CustomRequest("listSnapshots", p, &result); err != nil {
-		return nil, err
+		return nil, storageAPIError(err)
 	}
 	if len(result.Snapshots) == 0 {
 		return nil, ErrNotFound
@@ -105,7 +105,7 @@ func (c *client) CreateSnapshot(ctx context.Context, volumeID, name string) (*Sn
 
 	snapshot, err := c.Snapshot.CreateSnapshot(p)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "Error %v", err)
+		return nil, status.Errorf(codes.Internal, "Error %v", storageAPIError(err))
 	}
 
 	return &Snapshot{
@@ -129,7 +129,7 @@ func (c *client) DeleteSnapshot(_ context.Context, snapshotID string) error {
 		return ErrNotFound
 	}
 
-	return err
+	return storageAPIError(err)
 }
 
 func (c *client) GetSnapshotByName(ctx context.Context, name string) (*Snapshot, error) {
@@ -144,7 +144,7 @@ func (c *client) GetSnapshotByName(ctx context.Context, name string) (*Snapshot,
 	}
 	result, err := c.Snapshot.ListSnapshots(p)
 	if err != nil {
-		return nil, err
+		return nil, storageAPIError(err)
 	}
 	if len(result.Snapshots) == 0 {
 		return nil, ErrNotFound
@@ -190,7 +190,7 @@ func (c *client) ListSnapshots(ctx context.Context, volumeID, snapshotID string)
 	})
 	l, err := c.Snapshot.ListSnapshots(p)
 	if err != nil {
-		return nil, err
+		return nil, storageAPIError(err)
 	}
 	if l.Count == 0 {
 		return []*Snapshot{}, nil
