@@ -37,10 +37,12 @@ func mapVolume(vol *cloudstack.Volume) *Volume {
 		for _, tag := range vol.Tags {
 			if tag.Key == "mold.csi.snapshot-id" {
 				snapshotID = tag.Value
+
 				break
 			}
 		}
 	}
+
 	return &Volume{
 		ID:               vol.Id,
 		Name:             vol.Name,
@@ -206,5 +208,6 @@ func (c *client) CreateVolumeFromSnapshot(ctx context.Context, zoneID, name, pro
 	if err != nil {
 		return nil, fmt.Errorf("failed to create volume from snapshot %q: %w", snapshotID, err)
 	}
+
 	return mapVolume((*cloudstack.Volume)(vol)), nil
 }

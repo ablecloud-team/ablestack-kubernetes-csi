@@ -222,6 +222,7 @@ func (cs *controllerServer) restoreVolume(ctx context.Context, req *csi.CreateVo
 		vol.DiskOfferingID != offeringID || vol.ZoneID != snapshot.ZoneID || vol.Size != snapshot.Size {
 		return nil, status.Error(codes.FailedPrecondition, "Restored volume does not match the snapshot restore contract")
 	}
+
 	return volumeResponse(req, vol), nil
 }
 
@@ -395,9 +396,14 @@ func snapshotReceipt(snapshot *cloud.Snapshot) (*csi.Snapshot, error) {
 	if err != nil {
 		return nil, status.Error(codes.FailedPrecondition, "Snapshot receipt has invalid creation time")
 	}
-	return &csi.Snapshot{SnapshotId: snapshot.ID, SourceVolumeId: snapshot.VolumeID,
-		SizeBytes: snapshot.Size, CreationTime: timestamppb.New(t),
-		ReadyToUse: snapshot.State == "BackedUp"}, nil
+
+	return &csi.Snapshot{
+		SnapshotId:     snapshot.ID,
+		SourceVolumeId: snapshot.VolumeID,
+		SizeBytes:      snapshot.Size,
+		CreationTime:   timestamppb.New(t),
+		ReadyToUse:     snapshot.State == "BackedUp",
+	}, nil
 }
 
 func (cs *controllerServer) ListSnapshots(ctx context.Context, req *csi.ListSnapshotsRequest) (*csi.ListSnapshotsResponse, error) {

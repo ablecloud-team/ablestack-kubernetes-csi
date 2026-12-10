@@ -44,7 +44,7 @@ func (c *client) GetSnapshotByID(ctx context.Context, snapshotID string) (*Snaps
 	}
 	requester, ok := c.Custom.(snapshotRequester)
 	if !ok {
-		return nil, errors.New("Mold custom snapshot request is unavailable")
+		return nil, errors.New("custom snapshot request is unavailable")
 	}
 	p := &cloudstack.CustomServiceParams{}
 	p.SetParam("id", snapshotID)
@@ -90,6 +90,7 @@ func (c *client) GetSnapshotByID(ctx context.Context, snapshotID string) (*Snaps
 	if restore.Available && restore.Size == receipt.Size {
 		receipt.DiskOfferingID = restore.DiskOfferingID
 	}
+
 	return receipt, nil
 }
 

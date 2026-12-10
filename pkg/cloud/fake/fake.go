@@ -159,8 +159,8 @@ func (f *fakeConnector) ExpandVolume(_ context.Context, volumeID string, newSize
 	return cloud.ErrNotFound
 }
 
-func (f *fakeConnector) CreateVolumeFromSnapshot(_ context.Context, zoneID, name, _, snapshotID string) (*cloud.Volume, error) {
-	snapshot, err := f.GetSnapshotByID(context.Background(), snapshotID)
+func (f *fakeConnector) CreateVolumeFromSnapshot(ctx context.Context, zoneID, name, _, snapshotID string) (*cloud.Volume, error) {
+	snapshot, err := f.GetSnapshotByID(ctx, snapshotID)
 	if err != nil {
 		return nil, err
 	}

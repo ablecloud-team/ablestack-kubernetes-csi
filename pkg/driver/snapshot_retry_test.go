@@ -22,11 +22,12 @@ package driver
 import (
 	"context"
 	"errors"
+	"testing"
+
 	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/cloud"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"testing"
 )
 
 type existingVolumeConnector struct {
@@ -75,6 +76,7 @@ func (c *restoreConnector) GetVolumeByName(context.Context, string) (*cloud.Volu
 	if c.volume != nil {
 		return c.volume, nil
 	}
+
 	return nil, cloud.ErrNotFound
 }
 
@@ -84,11 +86,20 @@ func (c *restoreConnector) GetSnapshotByID(context.Context, string) (*cloud.Snap
 
 func (c *restoreConnector) CreateVolumeFromSnapshot(_ context.Context, zoneID, name, projectID, snapshotID string) (*cloud.Volume, error) {
 	c.creates++
-	c.volume = &cloud.Volume{ID: "restored", Name: name, State: "Ready", ZoneID: zoneID,
-		Size: c.snapshot.Size, DiskOfferingID: c.snapshot.DiskOfferingID, ProjectID: projectID, SnapshotID: snapshotID}
+	c.volume = &cloud.Volume{
+		ID:             "restored",
+		Name:           name,
+		State:          "Ready",
+		ZoneID:         zoneID,
+		Size:           c.snapshot.Size,
+		DiskOfferingID: c.snapshot.DiskOfferingID,
+		ProjectID:      projectID,
+		SnapshotID:     snapshotID,
+	}
 	if c.createErr != nil {
 		return nil, c.createErr
 	}
+
 	return c.volume, nil
 }
 
@@ -124,6 +135,7 @@ func TestRestoreValidatesPlacementBeforeAllocationAndRecoversLostResponse(t *tes
 				if status.Code(err) != tc.want || conn.creates != 0 {
 					t.Fatalf("expected validation before allocation: creates=%d, error=%v", conn.creates, err)
 				}
+
 				return
 			}
 			if status.Code(err) != codes.Unavailable {
