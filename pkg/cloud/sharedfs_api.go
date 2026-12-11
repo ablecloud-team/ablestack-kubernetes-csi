@@ -437,7 +437,9 @@ func (c *client) ensureSharedProtocol(ctx context.Context, svc *sharedService) e
 	}
 	for _, listen := range list {
 		if listen.text("protocol") == protocol && listen.text("enabled") == "true" {
-			return nil
+			if svc.protocol != SharedFSSMB || listen.text("listenip") == svc.ip {
+				return nil
+			}
 		}
 	}
 	if svc.protocol == SharedFSNVMeOF {
@@ -448,11 +450,15 @@ func (c *client) ensureSharedProtocol(ctx context.Context, svc *sharedService) e
 	}
 	api := "enableStorageServiceProtocol"
 	params := sharedArgs{"instanceid": instance, "protocol": protocol}
-	if svc.protocol == SharedFSNFS {
+	intent := sharedArgs{"api": api, "protocol": protocol}
+	switch svc.protocol {
+	case SharedFSNFS:
 		params["protocolmode"] = "V4_ONLY"
+	case SharedFSSMB:
+		params["listenip"], intent["listenip"] = svc.ip, svc.ip
 	}
 
-	return c.sharedConfigure(ctx, instance, protocol, api, params, sharedArgs{"api": api, "protocol": protocol})
+	return c.sharedConfigure(ctx, instance, protocol, api, params, intent)
 }
 
 func (c *client) sharedClients(ctx context.Context, svc *sharedService) (string, error) {
