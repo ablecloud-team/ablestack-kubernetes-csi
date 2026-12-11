@@ -585,6 +585,9 @@ spec:
           mountPath: /sys
         - name: cloudstack-conf
           mountPath: /etc/cloudstack-csi-driver
+        - name: kernel-modules
+          mountPath: /lib/modules
+          readOnly: true
         - name: iscsi-database
           mountPath: /var/lib/iscsi
         - name: iscsi-config
@@ -676,6 +679,10 @@ spec:
           readOnlyRootFilesystem: true
           allowPrivilegeEscalation: false
       volumes:
+      - name: kernel-modules
+        hostPath:
+          path: /lib/modules
+          type: DirectoryOrCreate
       - name: iscsi-database
         emptyDir:
           medium: Memory
