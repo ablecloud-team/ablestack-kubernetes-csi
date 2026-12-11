@@ -487,6 +487,35 @@ spec:
         secret:
           secretName: cloudstack-secret
 ---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mold-csi-auth
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cloudstack-csi-sharedfs-credentials
+  namespace: mold-csi-auth
+rules:
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["get", "create", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cloudstack-csi-sharedfs-credentials
+  namespace: mold-csi-auth
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: cloudstack-csi-sharedfs-credentials
+subjects:
+- kind: ServiceAccount
+  name: cloudstack-csi-controller
+  namespace: kube-system
+---
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -508,6 +537,8 @@ spec:
     spec:
       priorityClassName: system-node-critical
       serviceAccountName: cloudstack-csi-node
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
       nodeSelector:
         kubernetes.io/os: linux
       terminationGracePeriodSeconds: 30
@@ -554,6 +585,13 @@ spec:
           mountPath: /sys
         - name: cloudstack-conf
           mountPath: /etc/cloudstack-csi-driver
+        - name: kernel-modules
+          mountPath: /lib/modules
+          readOnly: true
+        - name: iscsi-database
+          mountPath: /var/lib/iscsi
+        - name: iscsi-config
+          mountPath: /etc/iscsi
         - name: udev-dir
           mountPath: /run/udev
           readOnly: true
@@ -641,6 +679,16 @@ spec:
           readOnlyRootFilesystem: true
           allowPrivilegeEscalation: false
       volumes:
+      - name: kernel-modules
+        hostPath:
+          path: /lib/modules
+          type: DirectoryOrCreate
+      - name: iscsi-database
+        emptyDir:
+          medium: Memory
+      - name: iscsi-config
+        emptyDir:
+          medium: Memory
       - name: plugin-dir
         hostPath:
           path: /var/lib/kubelet/plugins/csi.cloudstack.apache.org/

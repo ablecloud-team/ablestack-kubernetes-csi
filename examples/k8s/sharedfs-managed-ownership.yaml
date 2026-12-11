@@ -1,0 +1,150 @@
+# SPDX-License-Identifier: Apache-2.0
+# Licensed under the Apache License, Version 2.0.
+# https://www.apache.org/licenses/LICENSE-2.0
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mold-sharedfs-managed-registration
+  namespace: kube-system
+immutable: true
+data:
+  server: "192.0.2.10"
+  shareName: "managed-example"
+  scopeType: project
+  scopeId: "11111111-1111-4111-8111-111111111111"
+  exportId: "22222222-2222-4222-8222-222222222222"
+  backingVolumeId: "33333333-3333-4333-8333-333333333333"
+  namespace: "sharedfs-managed"
+  provisioner: "system:serviceaccount:kube-system:csi-nfs-controller-sa"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mold-sharedfs-pv-ownership
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["persistentvolumes"]
+        scope: Cluster
+  matchConditions:
+    - name: nfs-csi
+      expression: >-
+        request.operation == 'DELETE'
+          ? has(oldObject.spec.csi) && oldObject.spec.csi.driver == 'nfs.csi.k8s.io'
+          : has(object.spec.csi) && object.spec.csi.driver == 'nfs.csi.k8s.io'
+  variables:
+    - name: pv
+      expression: "request.operation == 'DELETE' ? oldObject : object"
+    - name: uuidPattern
+      expression: "'^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'"
+    - name: registration
+      expression: >-
+        has(params.data) &&
+        ['server', 'shareName', 'scopeType', 'scopeId', 'exportId', 'backingVolumeId', 'namespace', 'provisioner'].all(k, k in params.data) &&
+        params.data.shareName.matches('^[A-Za-z0-9_-]+$') &&
+        params.data.scopeType in ['project', 'account'] &&
+        [params.data.scopeId, params.data.exportId, params.data.backingVolumeId].all(id, id.matches(variables.uuidPattern))
+    - name: owned
+      expression: >-
+        variables.registration &&
+        variables.pv.spec.storageClassName == 'mold-sharedfs-managed' &&
+        has(variables.pv.spec.claimRef) &&
+        has(variables.pv.spec.claimRef.uid) &&
+        variables.pv.spec.claimRef.uid.matches(variables.uuidPattern) &&
+        variables.pv.spec.claimRef.namespace == params.data.namespace &&
+        variables.pv.metadata.name == 'pvc-' + variables.pv.spec.claimRef.uid &&
+        has(variables.pv.metadata.annotations) &&
+        'pv.kubernetes.io/provisioned-by' in variables.pv.metadata.annotations &&
+        variables.pv.metadata.annotations['pv.kubernetes.io/provisioned-by'] == 'nfs.csi.k8s.io' &&
+        has(variables.pv.spec.csi.volumeAttributes) &&
+        'server' in variables.pv.spec.csi.volumeAttributes &&
+        'share' in variables.pv.spec.csi.volumeAttributes &&
+        variables.pv.spec.csi.volumeAttributes.server == params.data.server &&
+        variables.pv.spec.csi.volumeAttributes.share == '/' + params.data.shareName &&
+        variables.pv.spec.csi.volumeHandle == params.data.server + '#' + params.data.shareName + '#' + variables.pv.metadata.name + '##'
+  validations:
+    - expression: >-
+        variables.pv.spec.persistentVolumeReclaimPolicy == 'Retain' ||
+        (variables.pv.spec.persistentVolumeReclaimPolicy == 'Delete' && variables.owned &&
+        (request.operation != 'CREATE' || request.userInfo.username == params.data.provisioner) &&
+        (request.operation != 'UPDATE' ||
+          (oldObject.spec.persistentVolumeReclaimPolicy == 'Delete' &&
+           has(oldObject.spec.claimRef) &&
+           oldObject.spec.claimRef.uid == object.spec.claimRef.uid &&
+           oldObject.spec.claimRef.namespace == object.spec.claimRef.namespace &&
+           oldObject.spec.claimRef.name == object.spec.claimRef.name)))
+      message: "NFS Delete requires a provisioner-owned PVC UID and the registered SharedFS subdirectory"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mold-sharedfs-pv-ownership
+spec:
+  policyName: mold-sharedfs-pv-ownership
+  validationActions: ["Deny"]
+  paramRef:
+    name: mold-sharedfs-managed-registration
+    namespace: kube-system
+    parameterNotFoundAction: Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mold-sharedfs-pvc-scope
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["persistentvolumeclaims"]
+        scope: Namespaced
+  matchConditions:
+    - name: managed-storage-class
+      expression: "has(object.spec.storageClassName) && object.spec.storageClassName == 'mold-sharedfs-managed'"
+  validations:
+    - expression: >-
+        has(params.data) && 'namespace' in params.data &&
+        object.metadata.namespace == params.data.namespace &&
+        object.spec.accessModes == ['ReadWriteMany'] &&
+        (!has(object.spec.volumeMode) || object.spec.volumeMode == 'Filesystem') &&
+        !has(object.spec.dataSource) && !has(object.spec.dataSourceRef)
+      message: "Managed SharedFS requires a new filesystem RWX claim in the registered namespace"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mold-sharedfs-pvc-scope
+spec:
+  policyName: mold-sharedfs-pvc-scope
+  validationActions: ["Deny"]
+  paramRef:
+    name: mold-sharedfs-managed-registration
+    namespace: kube-system
+    parameterNotFoundAction: Deny
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: mold-sharedfs-managed
+provisioner: nfs.csi.k8s.io
+parameters:
+  server: "192.0.2.10"
+  share: "/managed-example"
+  mountPermissions: "0"
+  onDelete: delete
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+mountOptions:
+  - nfsvers=4.1

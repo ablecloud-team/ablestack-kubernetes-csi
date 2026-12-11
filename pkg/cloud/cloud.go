@@ -24,6 +24,8 @@ package cloud
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/url"
 
 	"github.com/ablecloud-team/ablestack-mold-go/v2/cloudstack"
 	"k8s.io/klog/v2"
@@ -46,8 +48,7 @@ type Interface interface {
 	DetachVolume(ctx context.Context, volumeID string) error
 	ExpandVolume(ctx context.Context, volumeID string, newSizeInGB int64) error
 
-	MarkVolumeSnapshotSource(ctx context.Context, volumeID, snapshotID string) error
-	CreateVolumeFromSnapshot(ctx context.Context, zoneID, name, projectID, snapshotID string, sizeInGB int64) (*Volume, error)
+	CreateVolumeFromSnapshot(ctx context.Context, zoneID, name, projectID, snapshotID string) (*Volume, error)
 	GetSnapshotByID(ctx context.Context, snapshotID string) (*Snapshot, error)
 	GetSnapshotByName(ctx context.Context, name string) (*Snapshot, error)
 	CreateSnapshot(ctx context.Context, volumeID, name string) (*Snapshot, error)
@@ -85,8 +86,9 @@ type Snapshot struct {
 	ProjectID string
 	ZoneID    string
 
-	VolumeID  string
-	CreatedAt string
+	VolumeID       string
+	CreatedAt      string
+	DiskOfferingID string
 }
 
 // VM represents a CloudStack Virtual Machine.
@@ -101,10 +103,22 @@ var (
 	ErrAlreadyExists = errors.New("already exists")
 )
 
+// A Mold transport error includes the signed request URL. Keep its cause
+// when returning the error to CSI without including the signed URL.
+func storageAPIError(err error) error {
+	var requestErr *url.Error
+	if errors.As(err, &requestErr) {
+		return fmt.Errorf("request to Mold API failed: %w", requestErr.Err)
+	}
+
+	return err
+}
+
 // client is the implementation of Interface.
 type client struct {
 	*cloudstack.CloudStackClient
-	projectID string // Used by some specific cloudstack api calls
+	projectID   string // Used by some specific cloudstack api calls
+	clusterUUID string
 }
 
 // New creates a new cloud connector, given its configuration.
@@ -118,5 +132,5 @@ func New(config *Config) Interface {
 		klog.Background().V(2).Info("Set projectID to cloud connector", "projectID", config.ProjectID)
 	}
 
-	return &client{csClient, config.ProjectID}
+	return &client{CloudStackClient: csClient, projectID: config.ProjectID, clusterUUID: config.ClusterUUID}
 }

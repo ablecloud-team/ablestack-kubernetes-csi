@@ -21,22 +21,20 @@ package driver
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
 	"strconv"
 	"time"
 
+	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/cloud"
+	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/util"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/kubernetes-csi/csi-lib-utils/protosanitizer"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"k8s.io/klog/v2"
-
-	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/cloud"
-	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/util"
 )
 
 // onlyVolumeCapAccessMode is the only volume capability access
@@ -72,7 +70,7 @@ func NewControllerServer(connector cloud.Interface) csi.ControllerServer {
 //nolint:gocognit
 func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
 	logger := klog.FromContext(ctx)
-	logger.V(6).Info("CreateVolume: called", "args", *req)
+	logger.V(6).Info("CreateVolume: called", "args", protosanitizer.StripSecrets(*req))
 
 	// Check arguments.
 
@@ -80,6 +78,13 @@ func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 		return nil, status.Error(codes.InvalidArgument, "Volume name missing in request")
 	}
 	name := req.GetName()
+	if backend := req.GetParameters()[sharedBackendKey]; backend != "" {
+		if backend != "sharedfs" {
+			return nil, status.Error(codes.InvalidArgument, "Unrecognized storage backend")
+		}
+
+		return cs.createSharedVolume(ctx, req)
+	}
 
 	volCaps := req.GetVolumeCapabilities()
 	if len(volCaps) == 0 {
@@ -133,77 +138,22 @@ func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 			return nil, status.Error(codes.FailedPrecondition, "Existing volume is not in a usable storage state")
 		}
 		// Existing volume is ok.
-		resp := &csi.CreateVolumeResponse{
-			Volume: &csi.Volume{
-				VolumeId:      vol.ID,
-				CapacityBytes: vol.Size,
-				VolumeContext: req.GetParameters(),
-				ContentSource: req.GetVolumeContentSource(),
-				AccessibleTopology: []*csi.Topology{
-					Topology{ZoneID: vol.ZoneID}.ToCSI(),
-				},
-			},
-		}
-
-		return resp, nil
+		return volumeResponse(req, vol), nil
 	}
 
-	// We have to create the volume.
+	if snapshotID != "" {
+		return cs.restoreVolume(ctx, req, diskOfferingID, snapshotID)
+	}
 
-	// Determine volume size using requested capacity range.
 	sizeInGB, err := determineSize(req)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
-	// If creating from snapshot, get the snapshot size
-	var snapshotSizeGiB int64
-	if snapshotID != "" {
-		logger.Info("Creating volume from snapshot", "snapshotID", snapshotID)
-		// Call the cloud connector's CreateVolumeFromSnapshot if implemented
-		printVolumeAsJSON(req)
-		snapshot, err := cs.connector.GetSnapshotByID(ctx, snapshotID)
-		if errors.Is(err, cloud.ErrNotFound) {
-			return nil, status.Errorf(codes.NotFound, "Snapshot %v not found", snapshotID)
-		} else if err != nil {
-			// Error with CloudStack
-			return nil, status.Errorf(codes.Internal, "Error %v", err)
-		}
-
-		logger.Info("PVC created with", "size", sizeInGB)
-		snapshotSizeGiB = util.RoundUpBytesToGB(snapshot.Size)
-		if snapshotSizeGiB > sizeInGB {
-			logger.Info("Snapshot size is greater than the request PVC, creating volume from snapshot of size", "snapshot size:", snapshotSizeGiB)
-			sizeInGB = snapshotSizeGiB
-		}
-
-		volFromSnapshot, err := cs.connector.CreateVolumeFromSnapshot(ctx, snapshot.ZoneID, name, snapshot.ProjectID, snapshotID, sizeInGB)
-		if err != nil {
-			return nil, status.Errorf(codes.Internal, "Cannot create volume from snapshot %s: %v", snapshotID, err.Error())
-		}
-
-		if err := cs.connector.MarkVolumeSnapshotSource(ctx, volFromSnapshot.ID, snapshotID); err != nil {
-			return nil, status.Error(codes.Unavailable, "Snapshot source receipt could not be persisted")
-		}
-		resp := &csi.CreateVolumeResponse{
-			Volume: &csi.Volume{
-				VolumeId:      volFromSnapshot.ID,
-				CapacityBytes: volFromSnapshot.Size,
-				VolumeContext: req.GetParameters(),
-				ContentSource: req.GetVolumeContentSource(),
-				AccessibleTopology: []*csi.Topology{
-					Topology{ZoneID: volFromSnapshot.ZoneID}.ToCSI(),
-				},
-			},
-		}
-
-		return resp, nil
-	}
-
 	// Determine zone using topology constraints.
 	var zoneID string
 	topologyRequirement := req.GetAccessibilityRequirements()
-	if topologyRequirement == nil || topologyRequirement.GetRequisite() == nil { //nolint:nestif
+	if len(topologyRequirement.GetRequisite()) == 0 { //nolint:nestif
 		// No topology requirement. Use random zone.
 		zones, err := cs.connector.ListZonesID(ctx)
 		if err != nil {
@@ -253,14 +203,41 @@ func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 	return resp, nil
 }
 
-func printVolumeAsJSON(vol *csi.CreateVolumeRequest) {
-	b, err := json.MarshalIndent(vol, "", "  ")
-	if err != nil {
-		klog.Errorf("Failed to marshal CreateVolumeRequest to JSON: %v", err)
-
-		return
+func (cs *controllerServer) restoreVolume(ctx context.Context, req *csi.CreateVolumeRequest, offeringID, snapshotID string) (*csi.CreateVolumeResponse, error) {
+	snapshot, err := cs.connector.GetSnapshotByID(ctx, snapshotID)
+	if errors.Is(err, cloud.ErrNotFound) {
+		return nil, status.Errorf(codes.NotFound, "Snapshot %s not found", snapshotID)
 	}
-	klog.V(5).Infof("CreateVolumeRequest as JSON:\n%s", string(b))
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "Cannot verify snapshot restore contract: %v", err)
+	}
+	if snapshot.ID != snapshotID || snapshot.ZoneID == "" || snapshot.Size <= 0 ||
+		snapshot.DiskOfferingID == "" || snapshot.State != "BackedUp" {
+		return nil, status.Error(codes.FailedPrecondition, "Snapshot restore contract is unavailable or the snapshot is not backed up")
+	}
+	expected := &cloud.Volume{DiskOfferingID: snapshot.DiskOfferingID, Size: snapshot.Size, ZoneID: snapshot.ZoneID}
+	if ok, message := checkVolumeSuitable(expected, offeringID, req.GetCapacityRange(), req.GetAccessibilityRequirements()); !ok {
+		return nil, status.Error(codes.InvalidArgument, message)
+	}
+
+	vol, err := cs.connector.CreateVolumeFromSnapshot(ctx, snapshot.ZoneID, req.GetName(), snapshot.ProjectID, snapshotID)
+	if err != nil {
+		return nil, status.Errorf(codes.Unavailable, "Cannot confirm snapshot restore: %v", err)
+	}
+	if vol == nil || vol.ID == "" || vol.SnapshotID != snapshotID || vol.State != "Ready" ||
+		vol.DiskOfferingID != offeringID || vol.ZoneID != snapshot.ZoneID || vol.Size != snapshot.Size {
+		return nil, status.Error(codes.FailedPrecondition, "Restored volume does not match the snapshot restore contract")
+	}
+
+	return volumeResponse(req, vol), nil
+}
+
+func volumeResponse(req *csi.CreateVolumeRequest, vol *cloud.Volume) *csi.CreateVolumeResponse {
+	return &csi.CreateVolumeResponse{Volume: &csi.Volume{
+		VolumeId: vol.ID, CapacityBytes: vol.Size, VolumeContext: req.GetParameters(),
+		ContentSource:      req.GetVolumeContentSource(),
+		AccessibleTopology: []*csi.Topology{Topology{ZoneID: vol.ZoneID}.ToCSI()},
+	}}
 }
 
 func checkVolumeSuitable(vol *cloud.Volume,
@@ -279,7 +256,7 @@ func checkVolumeSuitable(vol *cloud.Volume,
 		}
 	}
 
-	if topologyRequirement != nil && topologyRequirement.GetRequisite() != nil {
+	if len(topologyRequirement.GetRequisite()) > 0 {
 		reqTopology := topologyRequirement.GetRequisite()
 		if len(reqTopology) > 1 {
 			return false, "Too many topology requirements"
@@ -323,6 +300,14 @@ func determineSize(req *csi.CreateVolumeRequest) (int64, error) {
 }
 
 func (cs *controllerServer) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest) (*csi.DeleteVolumeResponse, error) {
+	if isSharedVolume(req.GetVolumeId()) {
+		if err := cs.releaseSharedVolume(ctx, req.GetVolumeId(), "", true); err != nil {
+			return nil, err
+		}
+
+		return &csi.DeleteVolumeResponse{}, nil
+	}
+
 	logger := klog.FromContext(ctx)
 	logger.V(4).Info("DeleteVolume: called", "args", *req)
 
@@ -360,6 +345,10 @@ func (cs *controllerServer) DeleteVolume(ctx context.Context, req *csi.DeleteVol
 }
 
 func (cs *controllerServer) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequest) (*csi.CreateSnapshotResponse, error) {
+	if isSharedVolume(req.GetSourceVolumeId()) {
+		return nil, status.Error(codes.Unimplemented, "SharedFS snapshots require a protocol-aware snapshot")
+	}
+
 	klog.V(4).Infof("CreateSnapshot")
 
 	if req.GetName() == "" {
@@ -425,9 +414,14 @@ func snapshotReceipt(snapshot *cloud.Snapshot) (*csi.Snapshot, error) {
 	if err != nil {
 		return nil, status.Error(codes.FailedPrecondition, "Snapshot receipt has invalid creation time")
 	}
-	return &csi.Snapshot{SnapshotId: snapshot.ID, SourceVolumeId: snapshot.VolumeID,
-		SizeBytes: snapshot.Size, CreationTime: timestamppb.New(t),
-		ReadyToUse: snapshot.State == "BackedUp" || snapshot.State == "CreatedOnPrimary"}, nil
+
+	return &csi.Snapshot{
+		SnapshotId:     snapshot.ID,
+		SourceVolumeId: snapshot.VolumeID,
+		SizeBytes:      snapshot.Size,
+		CreationTime:   timestamppb.New(t),
+		ReadyToUse:     snapshot.State == "BackedUp",
+	}, nil
 }
 
 func (cs *controllerServer) ListSnapshots(ctx context.Context, req *csi.ListSnapshotsRequest) (*csi.ListSnapshotsResponse, error) {
@@ -491,6 +485,10 @@ func (cs *controllerServer) DeleteSnapshot(ctx context.Context, req *csi.DeleteS
 }
 
 func (cs *controllerServer) ControllerPublishVolume(ctx context.Context, req *csi.ControllerPublishVolumeRequest) (*csi.ControllerPublishVolumeResponse, error) {
+	if isSharedVolume(req.GetVolumeId()) {
+		return cs.publishSharedVolume(ctx, req)
+	}
+
 	logger := klog.FromContext(ctx)
 	logger.V(6).Info("ControllerPublishVolume: called", "args", *req)
 
@@ -585,6 +583,14 @@ func (cs *controllerServer) ControllerPublishVolume(ctx context.Context, req *cs
 }
 
 func (cs *controllerServer) ControllerUnpublishVolume(ctx context.Context, req *csi.ControllerUnpublishVolumeRequest) (*csi.ControllerUnpublishVolumeResponse, error) {
+	if isSharedVolume(req.GetVolumeId()) {
+		if err := cs.releaseSharedVolume(ctx, req.GetVolumeId(), req.GetNodeId(), false); err != nil {
+			return nil, err
+		}
+
+		return &csi.ControllerUnpublishVolumeResponse{}, nil
+	}
+
 	logger := klog.FromContext(ctx)
 	logger.V(6).Info("ControllerUnpublishVolume: called", "args", *req)
 
@@ -642,6 +648,19 @@ func (cs *controllerServer) ControllerUnpublishVolume(ctx context.Context, req *
 }
 
 func (cs *controllerServer) ValidateVolumeCapabilities(ctx context.Context, req *csi.ValidateVolumeCapabilitiesRequest) (*csi.ValidateVolumeCapabilitiesResponse, error) {
+	if isSharedVolume(req.GetVolumeId()) {
+		if _, err := sharedReference(req.GetVolumeId()); err != nil {
+			return nil, err
+		}
+		if !sharedCapabilities(req.GetVolumeContext()[sharedProtocolKey], req.GetVolumeCapabilities()) {
+			return &csi.ValidateVolumeCapabilitiesResponse{Message: "Incompatible SharedFS capability"}, nil
+		}
+
+		return &csi.ValidateVolumeCapabilitiesResponse{Confirmed: &csi.ValidateVolumeCapabilitiesResponse_Confirmed{
+			VolumeContext: req.GetVolumeContext(), VolumeCapabilities: req.GetVolumeCapabilities(), Parameters: req.GetParameters(),
+		}}, nil
+	}
+
 	logger := klog.FromContext(ctx)
 	logger.V(6).Info("ValidateVolumeCapabilities: called", "args", *req)
 
@@ -686,6 +705,10 @@ func isValidVolumeCapabilities(volCaps []*csi.VolumeCapability) bool {
 }
 
 func (cs *controllerServer) ControllerExpandVolume(ctx context.Context, req *csi.ControllerExpandVolumeRequest) (*csi.ControllerExpandVolumeResponse, error) {
+	if isSharedVolume(req.GetVolumeId()) {
+		return nil, status.Error(codes.Unimplemented, "SharedFS expansion requires a protocol-aware resize")
+	}
+
 	logger := klog.FromContext(ctx)
 	logger.V(6).Info("ControllerExpandVolume: called", "args", protosanitizer.StripSecrets(*req))
 
@@ -708,20 +731,30 @@ func (cs *controllerServer) ControllerExpandVolume(ctx context.Context, req *csi
 	defer cs.volumeLocks.Release(volumeID)
 
 	volSizeBytes := capRange.GetRequiredBytes()
+	if volSizeBytes <= 0 {
+		return nil, status.Error(codes.InvalidArgument, "Volume capacity must be positive")
+	}
+
 	volSizeGB := util.RoundUpBytesToGB(volSizeBytes)
+	roundedSize := util.GigaBytesToBytes(volSizeGB)
 	maxVolSize := capRange.GetLimitBytes()
 
-	if maxVolSize > 0 && maxVolSize < util.GigaBytesToBytes(volSizeGB) {
+	if maxVolSize > 0 && maxVolSize < roundedSize {
 		return nil, status.Error(codes.OutOfRange, "Volume size exceeds the limit specified")
 	}
 
-	_, err := cs.connector.GetVolumeByID(ctx, volumeID)
+	vol, err := cs.connector.GetVolumeByID(ctx, volumeID)
 	if err != nil {
 		if errors.Is(err, cloud.ErrNotFound) {
 			return nil, status.Errorf(codes.NotFound, "Volume %v not found", volumeID)
 		}
 
 		return nil, status.Error(codes.Internal, fmt.Sprintf("GetVolume failed with error %v", err))
+	}
+
+	capacity := max(vol.Size, roundedSize)
+	if maxVolSize > 0 && capacity > maxVolSize {
+		return nil, status.Error(codes.OutOfRange, "Existing volume size exceeds the requested limit")
 	}
 
 	// lock out volumeID for clone and delete operation
@@ -750,7 +783,7 @@ func (cs *controllerServer) ControllerExpandVolume(ctx context.Context, req *csi
 	}
 
 	return &csi.ControllerExpandVolumeResponse{
-		CapacityBytes:         util.GigaBytesToBytes(volSizeGB),
+		CapacityBytes:         capacity,
 		NodeExpansionRequired: nodeExpansionRequired,
 	}, nil
 }

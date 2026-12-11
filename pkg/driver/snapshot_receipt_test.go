@@ -88,7 +88,7 @@ func TestSnapshotRetryFailsClosedForWrongSourceOrUnusableReceipt(t *testing.T) {
 		{"unproven-state", "", "vol-1", 4294967296, codes.FailedPrecondition, false},
 		{"missing-size", "BackedUp", "vol-1", 0, codes.FailedPrecondition, false},
 		{"pending", "BackingUp", "vol-1", 4294967296, codes.OK, false},
-		{"primary-ready", "CreatedOnPrimary", "vol-1", 4294967296, codes.OK, true},
+		{"primary-awaiting-backup", "CreatedOnPrimary", "vol-1", 4294967296, codes.OK, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			connector := &snapshotConnector{snapshot: &cloud.Snapshot{ID: "snap-1", VolumeID: tc.source, Size: tc.size, State: tc.state, CreatedAt: "2026-10-06T18:10:42+0000"}}

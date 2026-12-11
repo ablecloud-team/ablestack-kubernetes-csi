@@ -32,7 +32,7 @@ import (
 
 func TestSnapshotLookupsPreserveSizeAndCreationTime(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"listsnapshotsresponse":{"count":1,"snapshot":[{"id":"snap-1","name":"snapshot-pvc","state":"BackedUp","virtualsize":4294967296,"created":"2026-10-06T18:10:42+0000","volumeid":"vol-1"}]}}`)
+		fmt.Fprint(w, `{"listsnapshotsresponse":{"count":1,"snapshot":[{"id":"snap-1","name":"snapshot-pvc","state":"BackedUp","virtualsize":4294967296,"created":"2026-10-06T18:10:42+0000","volumeid":"vol-1","snapshotcontext":{"restore":{"available":true,"diskofferingid":"gfs2","size":4294967296}}}]}}`)
 	}))
 	defer server.Close()
 	c := New(&Config{APIURL: server.URL, APIKey: "fixture", SecretKey: "fixture", VerifySSL: true})
@@ -42,10 +42,21 @@ func TestSnapshotLookupsPreserveSizeAndCreationTime(t *testing.T) {
 			t.Fatalf("snapshot metadata lost: %+v %v", s, err)
 		}
 	}
+	s, err := c.GetSnapshotByID(context.Background(), "snap-1")
+	if err != nil || s.DiskOfferingID != "gfs2" {
+		t.Fatalf("missing captured offering: %+v %v", s, err)
+	}
 }
 func TestVolumeReceiptIncludesStateAndSnapshotTag(t *testing.T) {
 	v := mapVolume(&cloudstack.Volume{Id: "vol-1", State: "Destroy", Tags: []cloudstack.Tags{{Key: "mold.csi.snapshot-id", Value: "snap-1"}}})
 	if v.State != "Destroy" || v.SnapshotID != "snap-1" {
 		t.Fatalf("invalid mapped receipt: %+v", v)
+	}
+}
+
+func TestNativeSnapshotReceiptTakesPrecedenceOverLegacyTag(t *testing.T) {
+	v := mapVolume(&cloudstack.Volume{Snapshotid: "native", Tags: []cloudstack.Tags{{Key: "mold.csi.snapshot-id", Value: "stale"}}})
+	if v.SnapshotID != "native" {
+		t.Fatalf("expected native restore source: %+v", v)
 	}
 }

@@ -33,11 +33,16 @@ import (
 
 func mapVolume(vol *cloudstack.Volume) *Volume {
 	snapshotID := vol.Snapshotid
-	for _, tag := range vol.Tags {
-		if tag.Key == "mold.csi.snapshot-id" {
-			snapshotID = tag.Value
+	if snapshotID == "" {
+		for _, tag := range vol.Tags {
+			if tag.Key == "mold.csi.snapshot-id" {
+				snapshotID = tag.Value
+
+				break
+			}
 		}
 	}
+
 	return &Volume{
 		ID:               vol.Id,
 		Name:             vol.Name,
@@ -65,7 +70,7 @@ func (c *client) GetVolumeByID(ctx context.Context, volumeID string) (*Volume, e
 			return nil, ErrNotFound
 		}
 
-		return nil, err
+		return nil, storageAPIError(err)
 	}
 
 	return mapVolume(volume), nil
@@ -83,7 +88,7 @@ func (c *client) GetVolumeByName(ctx context.Context, name string) (*Volume, err
 			return nil, ErrNotFound
 		}
 
-		return nil, err
+		return nil, storageAPIError(err)
 	}
 
 	return mapVolume(volume), nil
@@ -108,7 +113,7 @@ func (c *client) CreateVolume(ctx context.Context, diskOfferingID, zoneID, name 
 	})
 	vol, err := c.Volume.CreateVolume(p)
 	if err != nil {
-		return "", err
+		return "", storageAPIError(err)
 	}
 
 	return vol.Id, nil
@@ -126,7 +131,7 @@ func (c *client) DeleteVolume(ctx context.Context, id string) error {
 		return ErrNotFound
 	}
 
-	return err
+	return storageAPIError(err)
 }
 
 func (c *client) AttachVolume(ctx context.Context, volumeID, vmID string) (string, error) {
@@ -138,7 +143,7 @@ func (c *client) AttachVolume(ctx context.Context, volumeID, vmID string) (strin
 	})
 	r, err := c.Volume.AttachVolume(p)
 	if err != nil {
-		return "", err
+		return "", storageAPIError(err)
 	}
 
 	return strconv.FormatInt(r.Deviceid, 10), nil
@@ -153,7 +158,7 @@ func (c *client) DetachVolume(ctx context.Context, volumeID string) error {
 	})
 	_, err := c.Volume.DetachVolume(p)
 
-	return err
+	return storageAPIError(err)
 }
 
 // ExpandVolume expands the volume to new size.
@@ -161,12 +166,16 @@ func (c *client) ExpandVolume(ctx context.Context, volumeID string, newSizeInGB 
 	logger := klog.FromContext(ctx)
 	volume, _, err := c.Volume.GetVolumeByID(volumeID)
 	if err != nil {
-		return fmt.Errorf("failed to retrieve volume '%s': %w", volumeID, err)
+		return fmt.Errorf("failed to retrieve volume '%s': %w", volumeID, storageAPIError(err))
 	}
 	if volume.State != "Allocated" && volume.State != "Ready" {
 		return fmt.Errorf("volume '%s' is not in 'Allocated' or 'Ready' state to get resized", volumeID)
 	}
 	currentSize := volume.Size
+	if currentSize >= util.GigaBytesToBytes(newSizeInGB) {
+		return nil
+	}
+
 	currentSizeInGB := util.RoundUpBytesToGB(currentSize)
 	volumeName := volume.Name
 	p := c.Volume.NewResizeVolumeParams(volumeID)
@@ -182,53 +191,27 @@ func (c *client) ExpandVolume(ctx context.Context, volumeID string, newSizeInGB 
 	_, err = c.Volume.ResizeVolume(p)
 	if err != nil {
 		// Handle the error accordingly
-		return fmt.Errorf("failed to expand volume '%s': %w", volumeID, err)
+		return fmt.Errorf("failed to expand volume '%s': %w", volumeID, storageAPIError(err))
 	}
 
 	return nil
 }
 
-func (c *client) CreateVolumeFromSnapshot(ctx context.Context, zoneID, name, projectID, snapshotID string, sizeInGB int64) (*Volume, error) {
+func (c *client) CreateVolumeFromSnapshot(ctx context.Context, zoneID, name, projectID, snapshotID string) (*Volume, error) {
 	logger := klog.FromContext(ctx)
-
 	p := c.Volume.NewCreateVolumeParams()
 	p.SetZoneid(zoneID)
 	if projectID != "" {
 		p.SetProjectid(projectID)
 	}
 	p.SetName(name)
-	p.SetSize(sizeInGB)
 	p.SetSnapshotid(snapshotID)
-
-	logger.V(2).Info("CloudStack API call", "command", "CreateVolume", "params", map[string]string{
-		"name":       name,
-		"size":       strconv.FormatInt(sizeInGB, 10),
-		"snapshotid": snapshotID,
-		"zoneid":     zoneID,
-	})
-	// Execute the API call to create volume from snapshot
+	// Mold inherits the captured offering and size for data-disk snapshots.
+	logger.V(2).Info("Creating volume from snapshot", "name", name, "snapshotID", snapshotID, "zoneID", zoneID)
 	vol, err := c.Volume.CreateVolume(p)
 	if err != nil {
-		// Handle the error accordingly
-		return nil, fmt.Errorf("failed to create volume from snapshot '%s': %w", snapshotID, err)
+		return nil, fmt.Errorf("failed to create volume from snapshot %q: %w", snapshotID, storageAPIError(err))
 	}
 
-	return &Volume{
-		ID:               vol.Id,
-		Name:             vol.Name,
-		Size:             vol.Size,
-		DiskOfferingID:   vol.Diskofferingid,
-		DomainID:         vol.Domainid,
-		ProjectID:        vol.Projectid,
-		ZoneID:           vol.Zoneid,
-		VirtualMachineID: vol.Virtualmachineid,
-		DeviceID:         strconv.FormatInt(vol.Deviceid, 10),
-	}, nil
-}
-
-// MarkVolumeSnapshotSource persists the source receipt before a restore is acknowledged.
-func (c *client) MarkVolumeSnapshotSource(ctx context.Context, volumeID, snapshotID string) error {
-	p := c.Resourcetags.NewCreateTagsParams([]string{volumeID}, "Volume", map[string]string{"mold.csi.snapshot-id": snapshotID})
-	_, err := c.Resourcetags.CreateTags(p)
-	return err
+	return mapVolume((*cloudstack.Volume)(vol)), nil
 }
