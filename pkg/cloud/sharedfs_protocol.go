@@ -234,23 +234,6 @@ func (c *client) grantSharedAccess(ctx context.Context, svc *sharedService, id, 
 	return c.sharedConfigure(ctx, svc.instance.text("id"), p+":"+strconv.Itoa(len(rows)), api.createACL, params, intent)
 }
 
-func (c *client) attachReusedSharedData(ctx context.Context, svc *sharedService) error {
-	backing, err := c.GetVolumeByID(ctx, svc.dataID)
-	if err != nil {
-		return err
-	}
-	vm := svc.fs.text("virtualmachineid")
-	if backing.VirtualMachineID == vm && backing.State == sharedReady {
-		return nil
-	}
-	if backing.VirtualMachineID != "" {
-		return errors.New("the reused SharedFS DATA attachment is not ready")
-	}
-	_, err = c.AttachVolume(ctx, backing.ID, vm)
-
-	return err
-}
-
 func (c *client) PublishSharedFS(ctx context.Context, ref SharedFSReference, nodeID string, secrets map[string]string) (*SharedFSPublish, error) {
 	svc, err := c.referencedSharedService(ctx, ref)
 	if err != nil {
@@ -259,11 +242,6 @@ func (c *client) PublishSharedFS(ctx context.Context, ref SharedFSReference, nod
 	nodeIP, err := c.sharedNode(ctx, nodeID, svc.network)
 	if err != nil {
 		return nil, err
-	}
-	if svc.mode == SharedFSReuse {
-		if err := c.attachReusedSharedData(ctx, svc); err != nil {
-			return nil, err
-		}
 	}
 	if err := c.ensureSharedProtocol(ctx, svc); err != nil {
 		return nil, err
