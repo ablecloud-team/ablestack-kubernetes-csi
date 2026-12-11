@@ -163,64 +163,59 @@ func TestSharedFSReuseCreatesOnlyOneNewDataVolume(t *testing.T) {
 }
 
 func TestSharedFSReuseDeletesDataThroughBackingVolumeDetach(t *testing.T) {
-	for _, outcome := range []struct {
-		name          string
-		detachChanges bool
-	}{
-		{name: "release DATA after detach", detachChanges: true},
-		{name: "keep DATA while still attached"},
-	} {
-		t.Run(outcome.name, func(t *testing.T) {
-			var attached, deleted atomic.Bool
-			attached.Store(true)
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				api := r.FormValue("command")
-				result := map[string]interface{}{}
-				switch api {
-				case "listVolumes":
-					id := r.FormValue("id")
-					if id != "data" {
-						t.Errorf("lookup volume = %q, want data", id)
-					}
-					vm := ""
-					if attached.Load() {
-						vm = "storage-vm"
-					}
-					result["volume"] = []map[string]string{{"id": "data", "virtualmachineid": vm}}
-					result["count"] = 1
-				case "detachStorageServiceBackingVolume":
-					if r.FormValue("instanceid") != "instance" || r.FormValue("volumeid") != "data" {
-						t.Error("detach is not scoped to the selected instance and data")
-					}
-					attached.Store(!outcome.detachChanges)
-					result["success"] = true
-				case "deleteVolume":
-					if attached.Load() || r.FormValue("id") != "data" {
-						t.Error("attempted to delete DATA outside the detached volume")
-					}
-					deleted.Store(true)
-					result["success"] = true
-				default:
-					t.Errorf("unexpected Mold API %s", api)
-					w.WriteHeader(http.StatusBadRequest)
-
-					return
-				}
-				_ = json.NewEncoder(w).Encode(map[string]interface{}{strings.ToLower(api) + "response": result})
-			}))
-			defer server.Close()
-
-			conn := New(&Config{APIURL: server.URL, APIKey: "fixture", SecretKey: "fixture", VerifySSL: true}).(*client)
-			instance := sharedReply{"id": json.RawMessage(`"instance"`)}
-			err := conn.deleteReusedSharedData(context.Background(), &sharedService{instance: instance, dataID: "data"})
-			if outcome.detachChanges {
-				if err != nil || !deleted.Load() {
-					t.Fatalf("expected DATA deletion after detach, got deleted=%t, err=%v", deleted.Load(), err)
-				}
-			} else if err == nil || deleted.Load() {
-				t.Fatalf("expected attached DATA to be preserved, got deleted=%t, err=%v", deleted.Load(), err)
+	const dataID = "reused-backing-data"
+	var attached, allowDetach, deleted atomic.Bool
+	attached.Store(true)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		api := r.FormValue("command")
+		result := map[string]interface{}{}
+		switch api {
+		case "listVolumes":
+			if id := r.FormValue("id"); id != dataID {
+				t.Errorf("lookup volume = %q, want %q", id, dataID)
 			}
-		})
+			vm := ""
+			if attached.Load() {
+				vm = "storage-vm"
+			}
+			result["volume"] = []map[string]string{{"id": dataID, "virtualmachineid": vm}}
+			result["count"] = 1
+		case "detachStorageServiceBackingVolume":
+			if r.FormValue("instanceid") != "instance" || r.FormValue("volumeid") != dataID {
+				t.Error("detach is not scoped to the selected instance and data")
+			}
+			attached.Store(!allowDetach.Load())
+			result["success"] = true
+		case "deleteVolume":
+			if attached.Load() || r.FormValue("id") != dataID {
+				t.Error("attempted to delete DATA outside the detached volume")
+			}
+			deleted.Store(true)
+			result["success"] = true
+		default:
+			t.Errorf("unexpected Mold API %s", api)
+			w.WriteHeader(http.StatusBadRequest)
+
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{strings.ToLower(api) + "response": result})
+	}))
+	defer server.Close()
+
+	conn, ok := New(&Config{APIURL: server.URL, APIKey: "fixture", SecretKey: "fixture", VerifySSL: true}).(*client)
+	if !ok {
+		t.Fatal("the cloud connector must support SharedFS")
+	}
+	instance := sharedReply{"id": json.RawMessage(`"instance"`)}
+	service := &sharedService{instance: instance, dataID: dataID}
+
+	if err := conn.deleteReusedSharedData(context.Background(), service); err == nil || deleted.Load() {
+		t.Fatalf("expected attached DATA to be preserved, got deleted=%t, err=%v", deleted.Load(), err)
+	}
+
+	allowDetach.Store(true)
+	if err := conn.deleteReusedSharedData(context.Background(), service); err != nil || !deleted.Load() {
+		t.Fatalf("expected DATA deletion after detach, got deleted=%t, err=%v", deleted.Load(), err)
 	}
 }
 
