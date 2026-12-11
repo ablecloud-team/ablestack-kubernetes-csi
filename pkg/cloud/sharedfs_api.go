@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -197,11 +198,10 @@ func (c *client) sharedConfigure(ctx context.Context, instance, key, api string,
 }
 
 func (c *client) clusterForSharedFS(ctx context.Context, networkID string) (sharedReply, error) {
-	args := sharedArgs{}
-	if c.clusterUUID != "" {
-		args["id"] = c.clusterUUID
+	if c.clusterUUID == "" {
+		return nil, fmt.Errorf("SharedFS requires a CKS cluster UUID")
 	}
-	rows, err := c.sharedList(ctx, "listKubernetesClusters", args)
+	rows, err := c.sharedList(ctx, "listKubernetesClusters", sharedArgs{"id": c.clusterUUID})
 	if err != nil {
 		return nil, err
 	}
@@ -216,6 +216,9 @@ func (c *client) CreateSharedFS(ctx context.Context, req SharedFSRequest) (*Shar
 	cluster, err := c.clusterForSharedFS(ctx, req.NetworkID)
 	if err != nil {
 		return nil, err
+	}
+	if len(req.AllowedZones) != 0 && !slices.Contains(req.AllowedZones, cluster.text("zoneid")) {
+		return nil, fmt.Errorf("The CKS zone is outside the requested SharedFS topology")
 	}
 	if req.ExistingSharedFSID != "" {
 		return c.createSharedDataVolume(ctx, req, cluster)
@@ -278,7 +281,13 @@ func (c *client) createSharedDataVolume(ctx context.Context, req SharedFSRequest
 	}
 	name := sharedDataName(cluster.text("id"), req.Name)
 	zone := cluster.text("zoneid")
-	read := func() (*Volume, error) { return c.GetVolumeByName(ctx, name) }
+	read := func() (sharedReply, error) {
+		rows, err := c.sharedList(ctx, "listVolumes", sharedArgs{"name": name, "zoneid": zone, "type": "DATADISK"})
+		if err != nil {
+			return nil, err
+		}
+		return oneShared(rows, "name", name)
+	}
 	vol, err := read()
 	if errors.Is(err, ErrNotFound) {
 		params := sharedArgs{"name": name, "zoneid": zone, "diskofferingid": req.DiskOfferingID, "size": req.SizeGiB}
@@ -290,12 +299,12 @@ func (c *client) createSharedDataVolume(ctx context.Context, req SharedFSRequest
 	if err != nil {
 		return nil, err
 	}
-	if vol.DiskOfferingID != req.DiskOfferingID || vol.Size != req.SizeGiB<<30 || vol.ZoneID != zone ||
-		(vol.VirtualMachineID != "" && vol.VirtualMachineID != svc.fs.text("virtualmachineid")) {
+	if vol.text("diskofferingid") != req.DiskOfferingID || vol.number("size") != req.SizeGiB<<30 || vol.text("zoneid") != zone ||
+		(vol.text("virtualmachineid") != "" && vol.text("virtualmachineid") != svc.fs.text("virtualmachineid")) {
 		return nil, ErrAlreadyExists
 	}
 
-	return &SharedFSVolume{ID: svc.fs.text("id"), BackingID: vol.ID, Protocol: req.Protocol, Size: vol.Size, ZoneID: zone}, nil
+	return &SharedFSVolume{ID: svc.fs.text("id"), BackingID: vol.text("id"), Protocol: req.Protocol, Size: vol.number("size"), ZoneID: zone}, nil
 }
 
 func (c *client) referencedSharedService(ctx context.Context, ref SharedFSReference) (*sharedService, error) {

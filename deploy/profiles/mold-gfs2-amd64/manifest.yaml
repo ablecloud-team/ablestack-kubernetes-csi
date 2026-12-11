@@ -585,10 +585,10 @@ spec:
           mountPath: /sys
         - name: cloudstack-conf
           mountPath: /etc/cloudstack-csi-driver
-        - name: iscsi-nodes
-          mountPath: /etc/iscsi/nodes
-        - name: iscsi-ifaces
-          mountPath: /etc/iscsi/ifaces
+        - name: iscsi-database
+          mountPath: /var/lib/iscsi
+        - name: iscsi-config
+          mountPath: /etc/iscsi
         - name: udev-dir
           mountPath: /run/udev
           readOnly: true
@@ -676,10 +676,10 @@ spec:
           readOnlyRootFilesystem: true
           allowPrivilegeEscalation: false
       volumes:
-      - name: iscsi-nodes
+      - name: iscsi-database
         emptyDir:
           medium: Memory
-      - name: iscsi-ifaces
+      - name: iscsi-config
         emptyDir:
           medium: Memory
       - name: plugin-dir

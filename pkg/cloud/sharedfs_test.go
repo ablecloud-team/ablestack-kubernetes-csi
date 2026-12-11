@@ -102,3 +102,53 @@ func TestSharedFSActivationReusesBackingData(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSharedFSReuseCreatesOnlyOneNewDataVolume(t *testing.T) {
+	const diskSize = 1 << 30
+	created := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		api := r.FormValue("command")
+		result := map[string]interface{}{}
+		row := func(key string, values ...map[string]interface{}) {
+			result[key], result["count"] = values, len(values)
+		}
+		switch api {
+		case "listKubernetesClusters":
+			row("kubernetescluster", map[string]interface{}{"id": "cluster", "networkid": "net", "zoneid": "zone"})
+		case "listSharedFileSystems":
+			row("sharedfilesystem", map[string]interface{}{"id": "fs", "name": "existing-nfs", "state": "Ready", "volumeid": "original-data", "virtualmachineid": "storage-vm"})
+		case "listStorageServiceInstances":
+			row("storageserviceinstance", map[string]interface{}{"id": "instance", "virtualmachineid": "storage-vm"})
+		case "listVirtualMachines":
+			row("virtualmachine", map[string]interface{}{"id": "storage-vm", "nic": []map[string]interface{}{{"networkid": "net", "ipaddress": "10.0.0.5"}}})
+		case "listVolumes":
+			if created != 0 {
+				row("volume", map[string]interface{}{"id": "new-data", "name": "cks-pvc-data-cluster-claim", "diskofferingid": "disk", "zoneid": "zone", "size": diskSize})
+			}
+		case "createVolume":
+			created++
+			if r.FormValue("name") != "cks-pvc-data-cluster-claim" || r.FormValue("zoneid") != "zone" {
+				t.Errorf("DATA creation is not scoped to the claim")
+			}
+		default:
+			t.Errorf("reuse called unexpected Mold API %s", api)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{strings.ToLower(api) + "response": result})
+	}))
+	defer server.Close()
+
+	conn := New(&Config{APIURL: server.URL, APIKey: "fixture", SecretKey: "fixture", ClusterUUID: "cluster", VerifySSL: true}).(SharedFSConnector)
+	for range 2 {
+		vol, err := conn.CreateSharedFS(context.Background(), SharedFSRequest{
+			Name: "claim", ExistingSharedFSID: "fs", Protocol: "smb", NetworkID: "net", DiskOfferingID: "disk", SizeGiB: 1,
+		})
+		if err != nil || vol.BackingID != "new-data" || vol.ID != "fs" || vol.Size != diskSize {
+			t.Fatalf("unexpected reuse result %+v, %v", vol, err)
+		}
+	}
+	if created != 1 {
+		t.Fatalf("created %d volumes for one claim", created)
+	}
+}

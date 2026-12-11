@@ -26,6 +26,7 @@ type SharedFSRequest struct {
 	RootDiskGiB                                                                        int64
 	ExistingSharedFSID                                                                 string
 	SizeGiB                                                                            int64
+	AllowedZones                                                                       []string
 }
 
 type SharedFSVolume struct {
@@ -42,9 +43,9 @@ type SharedFSReference struct {
 }
 
 type SharedFSPublish struct {
-	Server, Share, Target, DeviceID, Initiator string
-	Port                                       int
-	Unit                                       int
+	Server, Share, Target, DeviceID, Initiator, Username string
+	Port                                                 int
+	Unit                                                 int
 }
 
 // SharedFSConnector adds the file and network-block lifecycle to the existing disk connector.

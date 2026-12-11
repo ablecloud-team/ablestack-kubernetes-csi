@@ -209,14 +209,20 @@ func connectSharedISCSI(ctx context.Context, s sharedSession, initiator string, 
 	iscsiControl.Lock()
 	defer iscsiControl.Unlock()
 
-	conf, cleanup, err := sharedSecretFile([]byte("node.session.auth.authmethod = CHAP\n" +
-		"node.session.auth.username = " + user + "\nnode.session.auth.password = " + password + "\n"))
-	if err != nil {
-		return status.Error(codes.Internal, "Unable to prepare iSCSI CHAP")
+	const (
+		iface           = "mold-sharedfs"
+		config          = "/etc/iscsi/iscsid.conf"
+		initiatorConfig = "/etc/iscsi/initiatorname.iscsi"
+	)
+	if err := os.WriteFile(initiatorConfig, []byte("InitiatorName="+initiator+"\n"), 0600); err != nil {
+		return status.Error(codes.Internal, "Unable to prepare the SharedFS iSCSI initiator")
 	}
-	defer cleanup()
-	const iface = "mold-sharedfs"
-	_ = exec.CommandContext(ctx, "iscsid").Run()
+	if _, err := os.Stat(config); os.IsNotExist(err) {
+		if err := atomicSharedFile(config, nil); err != nil {
+			return status.Error(codes.Internal, "Unable to initialize the SharedFS iSCSI configuration")
+		}
+	}
+	_ = exec.CommandContext(ctx, "iscsid", "-c", config, "-i", initiatorConfig).Run()
 	if exec.CommandContext(ctx, "iscsiadm", "-m", "iface", "-I", iface).Run() != nil {
 		if exec.CommandContext(ctx, "iscsiadm", "-m", "iface", "-I", iface, "--op", "new").Run() != nil {
 			return status.Error(codes.Unavailable, "Unable to create the SharedFS iSCSI initiator interface")
@@ -228,8 +234,23 @@ func connectSharedISCSI(ctx context.Context, s sharedSession, initiator string, 
 	}
 	args := []string{"-m", "node", "-I", iface, "-T", s.Target, "-p", s.portal()}
 	if exec.CommandContext(ctx, "iscsiadm", args...).Run() != nil {
-		create := append(append([]string{}, args...), "--op", "new", "-c", conf)
-		if exec.CommandContext(ctx, "iscsiadm", create...).Run() != nil {
+		// iscsiadm reads node defaults using the daemon's configuration path.
+		// The driver owns this container file and keeps node records on tmpfs.
+		original, err := os.ReadFile(config)
+		if err != nil {
+			return status.Error(codes.Internal, "Unable to read the iSCSI default configuration")
+		}
+		chap := []byte("node.session.auth.authmethod = CHAP\n" +
+			"node.session.auth.username = " + user + "\nnode.session.auth.password = " + password + "\n")
+		if err := atomicSharedFile(config, chap); err != nil {
+			return status.Error(codes.Internal, "Unable to prepare iSCSI CHAP")
+		}
+		createErr := exec.CommandContext(ctx, "iscsiadm", append(append([]string{}, args...), "--op", "new")...).Run()
+		if err := atomicSharedFile(config, original); err != nil {
+			_ = os.Remove(config)
+			return status.Error(codes.Internal, "Unable to restore the iSCSI default configuration")
+		}
+		if createErr != nil {
 			return status.Error(codes.Unavailable, "Unable to create the SharedFS iSCSI node record")
 		}
 	}
@@ -238,6 +259,19 @@ func connectSharedISCSI(ctx context.Context, s sharedSession, initiator string, 
 	}
 
 	return nil
+}
+
+func atomicSharedFile(path string, content []byte) error {
+	file, err := os.CreateTemp(filepath.Dir(path), ".sharedfs-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, writeErr := file.Write(content)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), path)
 }
 
 func connectSharedNVMe(ctx context.Context, s sharedSession, initiator, nodeID string, secrets map[string]string) error {

@@ -171,9 +171,22 @@ func (cs *controllerServer) createSharedVolume(ctx context.Context, req *csi.Cre
 		}
 	}
 
+	var allowedZones []string
+	if want := req.GetAccessibilityRequirements().GetRequisite(); len(want) != 0 {
+		for _, candidate := range want {
+			zone, err := NewTopology(candidate)
+			if err == nil {
+				allowedZones = append(allowedZones, zone.ZoneID)
+			}
+		}
+		if len(allowedZones) == 0 {
+			return nil, status.Error(codes.InvalidArgument, "No valid SharedFS topology in the request")
+		}
+	}
 	vol, err := backend.CreateSharedFS(ctx, cloud.SharedFSRequest{
 		Name: pvcID, Protocol: protocol, NetworkID: params[sharedNetworkKey], ServiceOfferingID: params[sharedOfferingKey],
-		DiskOfferingID: params[DiskOfferingKey], StorageID: params[sharedStorageKey], ProjectID: params[sharedProjectKey], SizeGiB: size, RootDiskGiB: rootGiB, ExistingSharedFSID: params[sharedExistingKey],
+		DiskOfferingID: params[DiskOfferingKey], StorageID: params[sharedStorageKey], ProjectID: params[sharedProjectKey],
+		SizeGiB: size, RootDiskGiB: rootGiB, ExistingSharedFSID: params[sharedExistingKey], AllowedZones: allowedZones,
 	})
 	if err != nil {
 		return nil, sharedStatus(err)
@@ -186,19 +199,6 @@ func (cs *controllerServer) createSharedVolume(ctx context.Context, req *csi.Cre
 		return nil, status.Error(codes.FailedPrecondition, "Mold returned an incomplete SharedFS receipt")
 	}
 	topology := Topology{ZoneID: vol.ZoneID}.ToCSI()
-	if want := req.GetAccessibilityRequirements().GetRequisite(); len(want) != 0 {
-		matches := false
-		for _, candidate := range want {
-			other, err := NewTopology(candidate)
-			if err == nil && other.ZoneID == vol.ZoneID {
-				matches = true
-				break
-			}
-		}
-		if !matches {
-			return nil, status.Error(codes.FailedPrecondition, "SharedFS is outside the requested topology")
-		}
-	}
 
 	if _, err := sharedCredentials(ctx, handle, true); err != nil {
 		return nil, err
@@ -246,7 +246,7 @@ func (cs *controllerServer) publishSharedVolume(ctx context.Context, req *csi.Co
 
 	return &csi.ControllerPublishVolumeResponse{PublishContext: map[string]string{
 		"server": info.Server, "share": info.Share, "target": info.Target,
-		"initiator": info.Initiator, "node-id": req.GetNodeId(), "port": strconv.Itoa(info.Port), "unit": strconv.Itoa(info.Unit), "device-id": info.DeviceID,
+		"initiator": info.Initiator, "node-id": req.GetNodeId(), "port": strconv.Itoa(info.Port), "unit": strconv.Itoa(info.Unit), "device-id": info.DeviceID, "username": info.Username,
 	}}, nil
 }
 

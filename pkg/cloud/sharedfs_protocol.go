@@ -51,6 +51,14 @@ func (s *sharedService) shareName() string {
 	return "pvc-" + strings.ReplaceAll(s.dataID, "-", "")
 }
 
+func (s *sharedService) smbUser() string {
+	identity := strings.ReplaceAll(s.dataID, "-", "")
+	if len(identity) > 24 {
+		identity = identity[:24]
+	}
+	return "csi-" + identity
+}
+
 func (s *sharedService) targetName() string {
 	identity := s.fs.text("id")
 	if s.mode != "" {
@@ -100,11 +108,17 @@ func (c *client) createSharedResource(ctx context.Context, svc *sharedService, s
 		if svc.mode == "sharedfs-existing" {
 			importMode = "MOUNT_EXISTING"
 		}
-		params["name"], params["volumeid"], params["filesystem"], params["importmode"], params["createdirectory"] = svc.shareName(), volumeID, "EXT4", importMode, true
-		intent["name"], intent["volumeid"], intent["createdirectory"] = svc.shareName(), volumeID, true
+		params["name"], params["volumeid"], params["importmode"] = svc.shareName(), volumeID, importMode
+		intent["name"], intent["volumeid"] = svc.shareName(), volumeID
+		if svc.mode != "sharedfs-existing" {
+			params["filesystem"], params["createdirectory"], intent["createdirectory"] = "EXT4", true, true
+		}
 		if svc.protocol == "nfs" {
-			params["deferapply"], params["rootsquash"], params["owneruid"], params["ownergid"], params["mode"] = true, true, 65534, 65534, "0770"
-			intent["posixchanges"] = sharedArgs{"ownerUid": 65534, "ownerGid": 65534, "mode": "0770"}
+			params["deferapply"], params["rootsquash"] = true, true
+			if svc.mode != "sharedfs-existing" {
+				params["owneruid"], params["ownergid"], params["mode"] = 65534, 65534, "0770"
+				intent["posixchanges"] = sharedArgs{"ownerUid": 65534, "ownerGid": 65534, "mode": "0770"}
+			}
 		} else {
 			cidrs, err := c.sharedClients(ctx, svc)
 			if err != nil {
@@ -112,13 +126,13 @@ func (c *client) createSharedResource(ctx context.Context, svc *sharedService, s
 			}
 			clients := strings.Split(cidrs, ",")
 			encoded, _ := json.Marshal(clients)
-			if secrets["username"] != "pvc-user" || secrets["password"] == "" {
+			if secrets["password"] == "" {
 				return nil, fmt.Errorf("missing SharedFS SMB credentials")
 			}
 			params["clientcidrs"], params["guestok"], params["aclprincipaltype"], params["aclprincipal"], params["aclpassword"], params["aclpermission"] =
-				string(encoded), false, "LOCAL_USER", secrets["username"], secrets["password"], "READ_WRITE"
+				string(encoded), false, "LOCAL_USER", svc.smbUser(), secrets["password"], "READ_WRITE"
 			intent["smbclientaccess"], intent["guestok"], intent["publicationrequired"] = sharedArgs{"cidrs": clients}, false, true
-			intent["smbprincipal"], intent["smbprincipaltype"] = secrets["username"], "LOCAL_USER"
+			intent["smbprincipal"], intent["smbprincipaltype"] = svc.smbUser(), "LOCAL_USER"
 		}
 	case "iscsi":
 		params["targetname"], params["volumeid"], params["lun"] = svc.targetName(), volumeID, "0"
@@ -229,6 +243,9 @@ func (c *client) PublishSharedFS(ctx context.Context, ref SharedFSReference, nod
 		receipt.Target = svc.targetName()
 		receipt.Initiator = sharedPrincipal(svc.protocol, nodeID, nodeIP)
 	}
+	if svc.protocol == "smb" {
+		receipt.Username = svc.smbUser()
+	}
 	if svc.protocol == "nvmeof" {
 		if err := c.ensureSharedNamespace(ctx, svc, resource.text("id")); err != nil {
 			return nil, err
@@ -302,6 +319,12 @@ func (c *client) DeleteSharedFS(ctx context.Context, ref SharedFSReference) erro
 		}
 	}
 	svc, err := c.referencedSharedService(ctx, ref)
+	if errors.Is(err, ErrNotFound) && ref.Mode == "sharedfs-reuse" {
+		_, dataErr := c.GetVolumeByID(ctx, ref.BackingID)
+		if errors.Is(dataErr, ErrNotFound) {
+			return nil
+		}
+	}
 	if err != nil {
 		return err
 	}

@@ -100,7 +100,7 @@ func (ns *nodeServer) stageFileShare(ctx context.Context, req *csi.NodeStageVolu
 
 	if protocol == "smb" {
 		secrets := req.GetSecrets()
-		user, password := secrets["username"], secrets["password"]
+		user, password := pub["username"], secrets["password"]
 		if user == "" || password == "" || strings.ContainsAny(user+password, "\r\n\x00") {
 			return status.Error(codes.InvalidArgument, "A valid SMB stage secret is required")
 		}
