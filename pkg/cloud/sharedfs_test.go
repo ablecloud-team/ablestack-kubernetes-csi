@@ -50,7 +50,7 @@ func TestSharedFSActivationReusesBackingData(t *testing.T) {
 				ip = "10.0.0.10"
 			}
 			row("virtualmachine", map[string]interface{}{"id": r.FormValue("id"), "nic": []map[string]interface{}{{"networkid": "net", "ipaddress": ip}}})
-		case "listVolumes":
+		case sharedListVolumes:
 			row("volume", map[string]interface{}{"id": "data", "virtualmachineid": "storage-vm"})
 		case "listStorageServiceProtocols":
 			if enabled {
@@ -81,14 +81,18 @@ func TestSharedFSActivationReusesBackingData(t *testing.T) {
 		default:
 			t.Errorf("existing activation called unexpected API %s", api)
 			w.WriteHeader(http.StatusBadRequest)
+
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{strings.ToLower(api) + "response": response})
 	}))
 	defer server.Close()
 
-	c := New(&Config{APIURL: server.URL, APIKey: "fixture", SecretKey: "fixture", VerifySSL: true}).(SharedFSConnector)
-	ref := SharedFSReference{ID: "fs", BackingID: "data", Protocol: "nfs", Mode: "sharedfs-existing"}
+	c, ok := New(&Config{APIURL: server.URL, APIKey: "fixture", SecretKey: "fixture", VerifySSL: true}).(SharedFSConnector)
+	if !ok {
+		t.Fatal("the cloud connector must support SharedFS")
+	}
+	ref := SharedFSReference{ID: "fs", BackingID: "data", Protocol: SharedFSNFS, Mode: SharedFSExisting}
 	for range 2 {
 		got, err := c.PublishSharedFS(context.Background(), ref, "worker", nil)
 		if err != nil || got.Share != "/pvc-data" || got.Server != "10.0.0.5" {
@@ -116,12 +120,12 @@ func TestSharedFSReuseCreatesOnlyOneNewDataVolume(t *testing.T) {
 		case "listKubernetesClusters":
 			row("kubernetescluster", map[string]interface{}{"id": "cluster", "networkid": "net", "zoneid": "zone"})
 		case "listSharedFileSystems":
-			row("sharedfilesystem", map[string]interface{}{"id": "fs", "name": "existing-nfs", "state": "Ready", "volumeid": "original-data", "virtualmachineid": "storage-vm"})
+			row("sharedfilesystem", map[string]interface{}{"id": "fs", "name": "existing-nfs", "state": sharedReady, "volumeid": "original-data", "virtualmachineid": "storage-vm"})
 		case "listStorageServiceInstances":
 			row("storageserviceinstance", map[string]interface{}{"id": "instance", "virtualmachineid": "storage-vm"})
 		case "listVirtualMachines":
 			row("virtualmachine", map[string]interface{}{"id": "storage-vm", "nic": []map[string]interface{}{{"networkid": "net", "ipaddress": "10.0.0.5"}}})
-		case "listVolumes":
+		case sharedListVolumes:
 			if created != 0 {
 				row("volume", map[string]interface{}{"id": "new-data", "name": "cks-pvc-data-cluster-claim", "diskofferingid": "disk", "zoneid": "zone", "size": diskSize})
 			}
@@ -133,16 +137,20 @@ func TestSharedFSReuseCreatesOnlyOneNewDataVolume(t *testing.T) {
 		default:
 			t.Errorf("reuse called unexpected Mold API %s", api)
 			w.WriteHeader(http.StatusBadRequest)
+
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{strings.ToLower(api) + "response": result})
 	}))
 	defer server.Close()
 
-	conn := New(&Config{APIURL: server.URL, APIKey: "fixture", SecretKey: "fixture", ClusterUUID: "cluster", VerifySSL: true}).(SharedFSConnector)
+	conn, ok := New(&Config{APIURL: server.URL, APIKey: "fixture", SecretKey: "fixture", ClusterUUID: "cluster", VerifySSL: true}).(SharedFSConnector)
+	if !ok {
+		t.Fatal("the cloud connector must support SharedFS")
+	}
 	for range 2 {
 		vol, err := conn.CreateSharedFS(context.Background(), SharedFSRequest{
-			Name: "claim", ExistingSharedFSID: "fs", Protocol: "smb", NetworkID: "net", DiskOfferingID: "disk", SizeGiB: 1,
+			Name: "claim", ExistingSharedFSID: "fs", Protocol: SharedFSSMB, NetworkID: "net", DiskOfferingID: "disk", SizeGiB: 1,
 		})
 		if err != nil || vol.BackingID != "new-data" || vol.ID != "fs" || vol.Size != diskSize {
 			t.Fatalf("unexpected reuse result %+v, %v", vol, err)

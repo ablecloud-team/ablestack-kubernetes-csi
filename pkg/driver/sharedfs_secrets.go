@@ -26,18 +26,20 @@ import (
 	"encoding/binary"
 	"hash/crc32"
 
+	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/cloud"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 )
 
-const sharedAuthNamespace = "mold-csi-auth"
-const sharedAuthOwner = "csi.cloudstack.apache.org/sharedfs-id"
+const (
+	sharedAuthNamespace = "mold-csi-auth"
+	sharedAuthOwner     = "csi.cloudstack.apache.org/sharedfs-id"
+)
 
 func authClient() (kubernetes.Interface, error) {
 	config, err := rest.InClusterConfig()
@@ -57,8 +59,8 @@ func sharedCredentials(ctx context.Context, handle string, create bool) (map[str
 	if err != nil {
 		return nil, err
 	}
-	if ref.Protocol == "nfs" || ref.Mode == "sharedfs-existing" {
-		return nil, nil
+	if ref.Protocol == cloud.SharedFSNFS || ref.Mode == cloud.SharedFSExisting {
+		return map[string]string{}, nil
 	}
 	client, err := authClient()
 	if err != nil {
@@ -74,8 +76,10 @@ func sharedCredentials(ctx context.Context, handle string, create bool) (map[str
 		}
 		immutable := true
 		secret, err = secrets.Create(ctx, &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{sharedAuthOwner: ref.ID},
-				Annotations: map[string]string{sharedAuthOwner: handle}},
+			ObjectMeta: metav1.ObjectMeta{
+				Name: name, Labels: map[string]string{sharedAuthOwner: ref.ID},
+				Annotations: map[string]string{sharedAuthOwner: handle},
+			},
 			Immutable: &immutable, StringData: values,
 		}, metav1.CreateOptions{})
 		if apierrors.IsAlreadyExists(err) {
@@ -98,12 +102,13 @@ func sharedCredentials(ctx context.Context, handle string, create bool) (map[str
 }
 
 func newSharedCredentials(protocol string) (map[string]string, error) {
-	if protocol == "nvmeof" {
+	if protocol == cloud.SharedFSNVMeOF {
 		value := make([]byte, 36)
 		if _, err := rand.Read(value[:32]); err != nil {
 			return nil, err
 		}
 		binary.LittleEndian.PutUint32(value[32:], crc32.ChecksumIEEE(value[:32]))
+
 		return map[string]string{"dhchap-key": "DHHC-1:00:" + base64.StdEncoding.EncodeToString(value) + ":"}, nil
 	}
 	value := make([]byte, 12)
@@ -119,7 +124,7 @@ func deleteSharedCredentials(ctx context.Context, handle string) error {
 	if err != nil {
 		return err
 	}
-	if ref.Protocol == "nfs" || ref.Mode == "sharedfs-existing" {
+	if ref.Protocol == cloud.SharedFSNFS || ref.Mode == cloud.SharedFSExisting {
 		return nil
 	}
 	client, err := authClient()
@@ -138,7 +143,7 @@ func deleteSharedCredentials(ctx context.Context, handle string) error {
 	if secret.Labels[sharedAuthOwner] != ref.ID || secret.Annotations[sharedAuthOwner] != handle {
 		return status.Error(codes.FailedPrecondition, "SharedFS stage secret belongs to a different volume")
 	}
-	uid := types.UID(secret.UID)
+	uid := secret.UID
 	err = secrets.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
 	if err != nil && !apierrors.IsNotFound(err) {
 		return status.Error(codes.Unavailable, "Unable to remove the SharedFS stage secret")

@@ -21,6 +21,20 @@ package cloud
 
 import "context"
 
+const (
+	SharedFSNFS      = "nfs"
+	SharedFSSMB      = "smb"
+	SharedFSISCSI    = "iscsi"
+	SharedFSNVMeOF   = "nvmeof"
+	SharedFSExisting = "sharedfs-existing"
+	SharedFSReuse    = "sharedfs-reuse"
+	SharedFSNew      = "sharedfs"
+
+	sharedReady       = "Ready"
+	sharedListVolumes = "listVolumes"
+	sharedReadWrite   = "READ_WRITE"
+)
+
 type SharedFSRequest struct {
 	Name, Protocol, NetworkID, ServiceOfferingID, DiskOfferingID, StorageID, ProjectID string
 	RootDiskGiB                                                                        int64

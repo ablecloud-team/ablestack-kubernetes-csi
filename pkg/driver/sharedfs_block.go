@@ -33,6 +33,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/cloud"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -91,12 +92,18 @@ func (ns *nodeServer) stageNetworkBlock(ctx context.Context, req *csi.NodeStageV
 	if req.GetVolumeCapability().GetBlock() != nil {
 		return nil
 	}
+
+	return ns.mountSharedBlock(ctx, req, target, device)
+}
+
+func (ns *nodeServer) mountSharedBlock(ctx context.Context, req *csi.NodeStageVolumeRequest, target, device string) error {
 	mounted, err := ns.isMounted(ctx, target)
 	if mounted {
 		source, _, err := ns.mounter.GetDeviceName(target)
 		if err != nil || source != device {
 			return status.Error(codes.FailedPrecondition, "Staging path is mounted to a different device")
 		}
+
 		return nil
 	}
 	if err != nil && !os.IsNotExist(err) {
@@ -111,6 +118,17 @@ func (ns *nodeServer) stageNetworkBlock(ctx context.Context, req *csi.NodeStageV
 	}
 	if err := ns.mounter.MakeDir(target); err != nil {
 		return status.Error(codes.Internal, "Unable to create SharedFS staging path")
+	}
+	ref, err := sharedReference(req.GetVolumeId())
+	if err != nil {
+		return err
+	}
+	if ref.Mode == cloud.SharedFSExisting {
+		if err := ns.mounter.Mount(device, target, filesystem, req.GetVolumeCapability().GetMount().GetMountFlags()); err != nil {
+			return status.Error(codes.Unavailable, "Unable to mount the existing SharedFS block filesystem")
+		}
+
+		return nil
 	}
 	if err := ns.mounter.FormatAndMount(device, target, filesystem, req.GetVolumeCapability().GetMount().GetMountFlags()); err != nil {
 		return status.Error(codes.Internal, "Unable to mount the SharedFS block device")
@@ -142,7 +160,7 @@ func findSharedDevice(s sharedSession) (string, error) {
 	if err := verifySharedDeviceSession(s); err != nil {
 		return "", err
 	}
-	if s.Protocol == "iscsi" {
+	if s.Protocol == cloud.SharedFSISCSI {
 		dev, err := filepath.EvalSymlinks("/dev/disk/by-path/ip-" + s.portal() + "-iscsi-" + s.Target + "-lun-" + strconv.Itoa(s.Unit))
 		if err == nil && strings.HasPrefix(dev, "/dev/") && blockDevice(dev) {
 			return dev, nil
@@ -182,19 +200,21 @@ func findSharedDevice(s sharedSession) (string, error) {
 
 func blockDevice(path string) bool {
 	info, err := os.Stat(path)
+
 	return err == nil && info.Mode()&os.ModeDevice != 0 && info.Mode()&os.ModeCharDevice == 0
 }
 
 func readTrimmed(path string) string {
 	data, _ := os.ReadFile(path)
+
 	return strings.TrimSpace(string(data))
 }
 
 func connectSharedDevice(ctx context.Context, s sharedSession, initiator, nodeID string, secrets map[string]string) error {
 	switch s.Protocol {
-	case "iscsi":
+	case cloud.SharedFSISCSI:
 		return connectSharedISCSI(ctx, s, initiator, secrets)
-	case "nvmeof":
+	case cloud.SharedFSNVMeOF:
 		return connectSharedNVMe(ctx, s, initiator, nodeID, secrets)
 	default:
 		return status.Error(codes.InvalidArgument, "Invalid SharedFS block protocol")
@@ -214,7 +234,7 @@ func connectSharedISCSI(ctx context.Context, s sharedSession, initiator string, 
 		config          = "/etc/iscsi/iscsid.conf"
 		initiatorConfig = "/etc/iscsi/initiatorname.iscsi"
 	)
-	if err := os.WriteFile(initiatorConfig, []byte("InitiatorName="+initiator+"\n"), 0600); err != nil {
+	if err := os.WriteFile(initiatorConfig, []byte("InitiatorName="+initiator+"\n"), 0o600); err != nil {
 		return status.Error(codes.Internal, "Unable to prepare the SharedFS iSCSI initiator")
 	}
 	if _, err := os.Stat(config); os.IsNotExist(err) {
@@ -245,15 +265,17 @@ func connectSharedISCSI(ctx context.Context, s sharedSession, initiator string, 
 		if err := atomicSharedFile(config, chap); err != nil {
 			return status.Error(codes.Internal, "Unable to prepare iSCSI CHAP")
 		}
-		createErr := exec.CommandContext(ctx, "iscsiadm", append(append([]string{}, args...), "--op", "new")...).Run()
+		createErr := exec.CommandContext(ctx, "iscsiadm", append(append([]string{}, args...), "--op", "new")...).Run() // #nosec G204 -- port, address and target name are validated before invocation.
 		if err := atomicSharedFile(config, original); err != nil {
 			_ = os.Remove(config)
+
 			return status.Error(codes.Internal, "Unable to restore the iSCSI default configuration")
 		}
 		if createErr != nil {
 			return status.Error(codes.Unavailable, "Unable to create the SharedFS iSCSI node record")
 		}
 	}
+	// #nosec G204 -- port, address and target name are validated before invocation.
 	if exec.CommandContext(ctx, "iscsiadm", append(args, "--login")...).Run() != nil {
 		return status.Error(codes.Unavailable, "SharedFS iSCSI login failed")
 	}
@@ -271,6 +293,7 @@ func atomicSharedFile(path string, content []byte) error {
 	if err := errors.Join(writeErr, file.Close()); err != nil {
 		return err
 	}
+
 	return os.Rename(file.Name(), path)
 }
 
@@ -318,16 +341,16 @@ func detachSharedDevice(ctx context.Context, s sharedSession) error {
 	if err := verifySharedDeviceSession(s); err != nil {
 		return err
 	}
-	if s.Protocol == "iscsi" {
+	if s.Protocol == cloud.SharedFSISCSI {
 		iscsiControl.Lock()
 		defer iscsiControl.Unlock()
 		args := []string{"-m", "node", "-I", "mold-sharedfs", "-T", s.Target, "-p", s.portal()}
-		logoutErr := exec.CommandContext(ctx, "iscsiadm", append(append([]string{}, args...), "--logout")...).Run()
+		logoutErr := exec.CommandContext(ctx, "iscsiadm", append(append([]string{}, args...), "--logout")...).Run() // #nosec G204 -- port, address and target name are validated before invocation.
 		var exitErr *exec.ExitError
 		if logoutErr != nil && (!errors.As(logoutErr, &exitErr) || exitErr.ExitCode() != 21) {
 			return logoutErr
 		}
-		deleteErr := exec.CommandContext(ctx, "iscsiadm", append(args, "--op", "delete")...).Run()
+		deleteErr := exec.CommandContext(ctx, "iscsiadm", append(args, "--op", "delete")...).Run() // #nosec G204 -- port, address and target name are validated before invocation.
 		if deleteErr != nil && (!errors.As(deleteErr, &exitErr) || exitErr.ExitCode() != 21) {
 			return deleteErr
 		}
@@ -338,5 +361,5 @@ func detachSharedDevice(ctx context.Context, s sharedSession) error {
 		return nil
 	}
 
-	return exec.CommandContext(ctx, "nvme", "disconnect", "-n", s.Target).Run()
+	return exec.CommandContext(ctx, "nvme", "disconnect", "-n", s.Target).Run() // #nosec G204 -- port, address and target name are validated before invocation.
 }

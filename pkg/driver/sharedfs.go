@@ -60,9 +60,9 @@ func sharedReference(handle string) (cloud.SharedFSReference, error) {
 	switch {
 	case ref.Mode == "sharedfs" && len(parts) == 4:
 		ref.PVCID, ref.Protocol = parts[2], parts[3]
-	case ref.Mode == "sharedfs-reuse" && len(parts) == 5:
+	case ref.Mode == cloud.SharedFSReuse && len(parts) == 5:
 		ref.BackingID, ref.PVCID, ref.Protocol = parts[2], parts[3], parts[4]
-	case ref.Mode == "sharedfs-existing" && len(parts) == 4:
+	case ref.Mode == cloud.SharedFSExisting && len(parts) == 4:
 		ref.BackingID, ref.Protocol = parts[2], parts[3]
 	default:
 		return ref, status.Error(codes.InvalidArgument, "Invalid SharedFS volume handle")
@@ -73,16 +73,11 @@ func sharedReference(handle string) (cloud.SharedFSReference, error) {
 		}
 	}
 	switch ref.Protocol {
-	case "nfs", "smb", "iscsi", "nvmeof":
+	case cloud.SharedFSNFS, cloud.SharedFSSMB, cloud.SharedFSISCSI, cloud.SharedFSNVMeOF:
 		return ref, nil
 	default:
 		return ref, status.Error(codes.InvalidArgument, "Invalid SharedFS protocol")
 	}
-}
-
-func sharedID(handle string) (string, error) {
-	ref, err := sharedReference(handle)
-	return ref.ID, err
 }
 
 func sharedCapabilities(protocol string, caps []*csi.VolumeCapability) bool {
@@ -93,12 +88,12 @@ func sharedCapabilities(protocol string, caps []*csi.VolumeCapability) bool {
 	for _, cap := range caps {
 		mode := cap.GetAccessMode().GetMode()
 		switch protocol {
-		case "nfs", "smb":
+		case cloud.SharedFSNFS, cloud.SharedFSSMB:
 			if cap.GetMount() == nil || (mode != csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER &&
 				mode != csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER) {
 				return false
 			}
-		case "iscsi", "nvmeof":
+		case cloud.SharedFSISCSI, cloud.SharedFSNVMeOF:
 			if (cap.GetMount() == nil && cap.GetBlock() == nil) ||
 				mode != csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER {
 				return false
@@ -195,7 +190,7 @@ func (cs *controllerServer) createSharedVolume(ctx context.Context, req *csi.Cre
 	if params[sharedExistingKey] != "" {
 		handle = "sharedfs-reuse:" + vol.ID + ":" + vol.BackingID + ":" + pvcID + ":" + protocol
 	}
-	if _, err := sharedID(handle); err != nil || vol.Protocol != protocol || vol.Size <= 0 || vol.ZoneID == "" {
+	if _, err := sharedReference(handle); err != nil || vol.Protocol != protocol || vol.Size <= 0 || vol.ZoneID == "" {
 		return nil, status.Error(codes.FailedPrecondition, "Mold returned an incomplete SharedFS receipt")
 	}
 	topology := Topology{ZoneID: vol.ZoneID}.ToCSI()
@@ -233,7 +228,7 @@ func (cs *controllerServer) publishSharedVolume(ctx context.Context, req *csi.Co
 	defer cs.volumeLocks.Release(ref.ID)
 
 	credentials := req.GetSecrets()
-	if ref.Mode != "sharedfs-existing" {
+	if ref.Mode != cloud.SharedFSExisting {
 		credentials, err = sharedCredentials(ctx, req.GetVolumeId(), false)
 		if err != nil {
 			return nil, err
@@ -259,7 +254,7 @@ func (cs *controllerServer) releaseSharedVolume(ctx context.Context, handle, nod
 	if !ok {
 		return status.Error(codes.FailedPrecondition, "Mold SharedFS is unavailable")
 	}
-	if ref.Mode == "sharedfs-existing" {
+	if ref.Mode == cloud.SharedFSExisting {
 		return nil
 	}
 	if !cs.volumeLocks.TryAcquire(ref.ID) {

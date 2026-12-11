@@ -37,6 +37,9 @@ func TestMoldOwnershipV1ProviderConfigIsAcceptedByCsi(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if config.ClusterUUID != "11111111-1111-4111-8111-111111111111" {
+		t.Fatalf("cluster-uuid = %q", config.ClusterUUID)
+	}
 	if config.APIURL != "http://fixture.invalid/client/api" || config.APIKey != "fixture" {
 		t.Fatal("provider config was changed")
 	}

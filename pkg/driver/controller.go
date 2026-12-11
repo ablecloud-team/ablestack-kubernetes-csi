@@ -27,15 +27,14 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/cloud"
+	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/util"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/kubernetes-csi/csi-lib-utils/protosanitizer"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"k8s.io/klog/v2"
-
-	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/cloud"
-	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/util"
 )
 
 // onlyVolumeCapAccessMode is the only volume capability access
@@ -83,6 +82,7 @@ func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 		if backend != "sharedfs" {
 			return nil, status.Error(codes.InvalidArgument, "Unrecognized storage backend")
 		}
+
 		return cs.createSharedVolume(ctx, req)
 	}
 
@@ -304,6 +304,7 @@ func (cs *controllerServer) DeleteVolume(ctx context.Context, req *csi.DeleteVol
 		if err := cs.releaseSharedVolume(ctx, req.GetVolumeId(), "", true); err != nil {
 			return nil, err
 		}
+
 		return &csi.DeleteVolumeResponse{}, nil
 	}
 
@@ -586,6 +587,7 @@ func (cs *controllerServer) ControllerUnpublishVolume(ctx context.Context, req *
 		if err := cs.releaseSharedVolume(ctx, req.GetVolumeId(), req.GetNodeId(), false); err != nil {
 			return nil, err
 		}
+
 		return &csi.ControllerUnpublishVolumeResponse{}, nil
 	}
 
@@ -647,12 +649,13 @@ func (cs *controllerServer) ControllerUnpublishVolume(ctx context.Context, req *
 
 func (cs *controllerServer) ValidateVolumeCapabilities(ctx context.Context, req *csi.ValidateVolumeCapabilitiesRequest) (*csi.ValidateVolumeCapabilitiesResponse, error) {
 	if isSharedVolume(req.GetVolumeId()) {
-		if _, err := sharedID(req.GetVolumeId()); err != nil {
+		if _, err := sharedReference(req.GetVolumeId()); err != nil {
 			return nil, err
 		}
 		if !sharedCapabilities(req.GetVolumeContext()[sharedProtocolKey], req.GetVolumeCapabilities()) {
 			return &csi.ValidateVolumeCapabilitiesResponse{Message: "Incompatible SharedFS capability"}, nil
 		}
+
 		return &csi.ValidateVolumeCapabilitiesResponse{Confirmed: &csi.ValidateVolumeCapabilitiesResponse_Confirmed{
 			VolumeContext: req.GetVolumeContext(), VolumeCapabilities: req.GetVolumeCapabilities(), Parameters: req.GetParameters(),
 		}}, nil

@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -34,20 +35,29 @@ type protocolAPI struct {
 }
 
 var protocols = map[string]protocolAPI{
-	"nfs": {"listStorageNfsExports", "createStorageNfsExport", "deleteStorageNfsExport",
-		"listStorageNfsAcls", "createStorageNfsAcl", "deleteStorageNfsAcl", "exportid", "principal", 2049},
-	"smb": {"listStorageSmbShares", "createStorageSmbShare", "deleteStorageSmbShare",
-		"", "", "", "", "", 445},
-	"iscsi": {"listStorageIscsiTargets", "createStorageIscsiTarget", "deleteStorageIscsiTarget",
-		"listStorageIscsiAcls", "createStorageIscsiAcl", "deleteStorageIscsiAcl", "targetid", "initiatoriqn", 3260},
-	"nvmeof": {"listStorageNvmeOfSubsystems", "createStorageNvmeOfSubsystem", "deleteStorageNvmeOfSubsystem",
-		"listStorageNvmeOfHostAcls", "createStorageNvmeOfHostAcl", "deleteStorageNvmeOfHostAcl", "subsystemid", "hostnqn", 4420},
+	SharedFSNFS: {
+		"listStorageNfsExports", "createStorageNfsExport", "deleteStorageNfsExport",
+		"listStorageNfsAcls", "createStorageNfsAcl", "deleteStorageNfsAcl", "exportid", "principal", 2049,
+	},
+	SharedFSSMB: {
+		"listStorageSmbShares", "createStorageSmbShare", "deleteStorageSmbShare",
+		"", "", "", "", "", 445,
+	},
+	SharedFSISCSI: {
+		"listStorageIscsiTargets", "createStorageIscsiTarget", "deleteStorageIscsiTarget",
+		"listStorageIscsiAcls", "createStorageIscsiAcl", "deleteStorageIscsiAcl", "targetid", "initiatoriqn", 3260,
+	},
+	SharedFSNVMeOF: {
+		"listStorageNvmeOfSubsystems", "createStorageNvmeOfSubsystem", "deleteStorageNvmeOfSubsystem",
+		"listStorageNvmeOfHostAcls", "createStorageNvmeOfHostAcl", "deleteStorageNvmeOfHostAcl", "subsystemid", "hostnqn", 4420,
+	},
 }
 
 func (s *sharedService) shareName() string {
 	if s.mode == "" {
 		return "pvc"
 	}
+
 	return "pvc-" + strings.ReplaceAll(s.dataID, "-", "")
 }
 
@@ -56,6 +66,7 @@ func (s *sharedService) smbUser() string {
 	if len(identity) > 24 {
 		identity = identity[:24]
 	}
+
 	return "csi-" + identity
 }
 
@@ -64,17 +75,18 @@ func (s *sharedService) targetName() string {
 	if s.mode != "" {
 		identity = s.dataID
 	}
-	if s.protocol == "iscsi" {
+	if s.protocol == SharedFSISCSI {
 		return "iqn.2026-01.com.ablecloud:csi." + identity
 	}
+
 	return "nqn.2026-01.com.ablecloud:csi." + identity
 }
 
 func sharedPrincipal(protocol, nodeID, ip string) string {
 	switch protocol {
-	case "iscsi":
+	case SharedFSISCSI:
 		return "iqn.2026-01.com.ablecloud:cks." + nodeID
-	case "nvmeof":
+	case SharedFSNVMeOF:
 		return "nqn.2014-08.org.nvmexpress:uuid:" + nodeID
 	default:
 		return ip
@@ -84,15 +96,16 @@ func sharedPrincipal(protocol, nodeID, ip string) string {
 func (c *client) sharedResource(ctx context.Context, svc *sharedService) (sharedReply, error) {
 	api, ok := protocols[svc.protocol]
 	if !ok {
-		return nil, fmt.Errorf("invalid SharedFS protocol")
+		return nil, errors.New("invalid SharedFS protocol")
 	}
 	values, err := c.sharedList(ctx, api.list, sharedArgs{"instanceid": svc.instance.text("id")})
 	if err != nil {
 		return nil, err
 	}
-	if svc.protocol == "nfs" || svc.protocol == "smb" {
+	if svc.protocol == SharedFSNFS || svc.protocol == SharedFSSMB {
 		return oneShared(values, "name", svc.shareName())
 	}
+
 	return oneShared(values, "targetname", svc.targetName())
 }
 
@@ -103,61 +116,65 @@ func (c *client) createSharedResource(ctx context.Context, svc *sharedService, s
 	intent := sharedArgs{"api": api.create}
 	volumeID := svc.dataID
 	switch svc.protocol {
-	case "nfs", "smb":
+	case SharedFSNFS, SharedFSSMB:
 		importMode := "FORMAT_EMPTY"
-		if svc.mode == "sharedfs-existing" {
+		if svc.mode == SharedFSExisting {
 			importMode = "MOUNT_EXISTING"
 		}
 		params["name"], params["volumeid"], params["importmode"] = svc.shareName(), volumeID, importMode
 		intent["name"], intent["volumeid"] = svc.shareName(), volumeID
-		if svc.mode != "sharedfs-existing" {
+		if svc.mode != SharedFSExisting {
 			params["filesystem"], params["createdirectory"], intent["createdirectory"] = "EXT4", true, true
 		}
-		if svc.protocol == "nfs" {
+		if svc.protocol == SharedFSNFS && svc.mode != SharedFSExisting {
+			params["owneruid"], params["ownergid"], params["mode"] = 65534, 65534, "0770"
+			intent["posixchanges"] = sharedArgs{"ownerUid": 65534, "ownerGid": 65534, "mode": "0770"}
+		}
+		if svc.protocol == SharedFSNFS {
 			params["deferapply"], params["rootsquash"] = true, true
-			if svc.mode != "sharedfs-existing" {
-				params["owneruid"], params["ownergid"], params["mode"] = 65534, 65534, "0770"
-				intent["posixchanges"] = sharedArgs{"ownerUid": 65534, "ownerGid": 65534, "mode": "0770"}
-			}
 		} else {
 			cidrs, err := c.sharedClients(ctx, svc)
 			if err != nil {
 				return nil, err
 			}
 			clients := strings.Split(cidrs, ",")
-			encoded, _ := json.Marshal(clients)
-			if secrets["password"] == "" {
-				return nil, fmt.Errorf("missing SharedFS SMB credentials")
+			encoded, err := json.Marshal(clients)
+			if err != nil {
+				return nil, fmt.Errorf("encode SMB client addresses: %w", err)
 			}
-			params["clientcidrs"], params["guestok"], params["aclprincipaltype"], params["aclprincipal"], params["aclpassword"], params["aclpermission"] =
-				string(encoded), false, "LOCAL_USER", svc.smbUser(), secrets["password"], "READ_WRITE"
+			if secrets["password"] == "" {
+				return nil, errors.New("missing SharedFS SMB credentials")
+			}
+			params["clientcidrs"], params["guestok"], params["aclprincipaltype"], params["aclprincipal"], params["aclpassword"], params["aclpermission"] = string(encoded), false, "LOCAL_USER", svc.smbUser(), secrets["password"], sharedReadWrite
 			intent["smbclientaccess"], intent["guestok"], intent["publicationrequired"] = sharedArgs{"cidrs": clients}, false, true
 			intent["smbprincipal"], intent["smbprincipaltype"] = svc.smbUser(), "LOCAL_USER"
 		}
-	case "iscsi":
+	case SharedFSISCSI:
 		params["targetname"], params["volumeid"], params["lun"] = svc.targetName(), volumeID, "0"
 		intent["volumeid"] = volumeID
-	case "nvmeof":
+	case SharedFSNVMeOF:
 		params["subsystemnqn"], params["allowanyhost"], params["engine"], params["transport"] = svc.targetName(), false, "KERNEL_NVMET", "tcp"
 	default:
-		return nil, fmt.Errorf("invalid SharedFS protocol")
+		return nil, errors.New("invalid SharedFS protocol")
 	}
 	if err := c.sharedConfigure(ctx, instance, "resource:"+svc.dataID, api.create, params, intent); err != nil {
 		return nil, err
 	}
+
 	return c.sharedResource(ctx, svc)
 }
 
-func (c *client) sharedNamespace(ctx context.Context, svc *sharedService, targetID string) (sharedReply, error) {
-	rows, err := c.sharedList(ctx, "listStorageNvmeOfNamespaces", sharedArgs{"subsystemid": targetID})
+func (c *client) sharedNamespace(ctx context.Context, svc *sharedService) (sharedReply, error) {
+	rows, err := c.sharedList(ctx, "listStorageNvmeOfNamespaces", sharedArgs{"instanceid": svc.instance.text("id"), "subsystemnqn": svc.targetName()})
 	if err != nil {
 		return nil, err
 	}
+
 	return oneShared(rows, "volumeid", svc.dataID)
 }
 
 func (c *client) ensureSharedNamespace(ctx context.Context, svc *sharedService, targetID string) error {
-	namespace, err := c.sharedNamespace(ctx, svc, targetID)
+	namespace, err := c.sharedNamespace(ctx, svc)
 	if err == nil && namespace.text("id") != "" {
 		return nil
 	}
@@ -165,6 +182,7 @@ func (c *client) ensureSharedNamespace(ctx context.Context, svc *sharedService, 
 		return err
 	}
 	api := "createStorageNvmeOfNamespace"
+
 	return c.sharedConfigure(ctx, svc.instance.text("id"), "namespace:"+svc.dataID, api,
 		sharedArgs{"subsystemid": targetID, "namespaceid": "1", "volumeid": svc.dataID},
 		sharedArgs{"api": api, "volumeid": svc.dataID})
@@ -172,11 +190,12 @@ func (c *client) ensureSharedNamespace(ctx context.Context, svc *sharedService, 
 
 func (c *client) sharedAccessList(ctx context.Context, protocol, id string) ([]sharedReply, error) {
 	api := protocols[protocol]
+
 	return c.sharedList(ctx, api.listACL, sharedArgs{api.aclRef: id})
 }
 
 func (c *client) grantSharedAccess(ctx context.Context, svc *sharedService, id, p string, secrets map[string]string) error {
-	if svc.protocol == "smb" {
+	if svc.protocol == SharedFSSMB {
 		return nil
 	}
 	api := protocols[svc.protocol]
@@ -189,31 +208,30 @@ func (c *client) grantSharedAccess(ctx context.Context, svc *sharedService, id, 
 			return nil
 		}
 	}
-	if svc.protocol != "nfs" && len(rows) != 0 {
+	if svc.protocol != SharedFSNFS && len(rows) != 0 {
 		return fmt.Errorf("%w: SharedFS block target has a different initiator", ErrAlreadyExists)
 	}
 	params := sharedArgs{api.aclRef: id, api.principalField: p}
 	intent := sharedArgs{"api": api.createACL}
 	switch svc.protocol {
-	case "nfs":
-		params["principaltype"], params["permission"], params["rootsquash"] = "IP_ADDRESS", "READ_WRITE", true
+	case SharedFSNFS:
+		params["principaltype"], params["permission"], params["rootsquash"] = "IP_ADDRESS", sharedReadWrite, true
 		intent["exportid"] = id
-		intent["nfsclientpolicy"] = sharedArgs{"principal": p, "principaltype": "IP_ADDRESS", "permission": "READ_WRITE", "rootsquash": true}
-	case "iscsi":
+		intent["nfsclientpolicy"] = sharedArgs{"principal": p, "principaltype": "IP_ADDRESS", "permission": sharedReadWrite, "rootsquash": true}
+	case SharedFSISCSI:
 		if secrets["username"] == "" || secrets["password"] == "" {
-			return fmt.Errorf("missing SharedFS CHAP credentials")
+			return errors.New("missing SharedFS CHAP credentials")
 		}
-		params["permission"], params["chapenabled"], params["chapusername"], params["chapsecret"] =
-			"READ_WRITE", true, secrets["username"], secrets["password"]
-	case "nvmeof":
+		params["permission"], params["chapenabled"], params["chapusername"], params["chapsecret"] = sharedReadWrite, true, secrets["username"], secrets["password"]
+	case SharedFSNVMeOF:
 		if secrets["dhchap-key"] == "" {
-			return fmt.Errorf("missing SharedFS NVMe-oF credentials")
+			return errors.New("missing SharedFS NVMe-oF credentials")
 		}
 		params["dhchapenabled"], params["dhchapkey"] = true, secrets["dhchap-key"]
 	}
 	// Use the current revision in the request key so re-attachment after ACL removal
 	// does not replay a previously completed create-ACL operation.
-	return c.sharedConfigure(ctx, svc.instance.text("id"), p+":"+fmt.Sprint(len(rows)), api.createACL, params, intent)
+	return c.sharedConfigure(ctx, svc.instance.text("id"), p+":"+strconv.Itoa(len(rows)), api.createACL, params, intent)
 }
 
 func (c *client) PublishSharedFS(ctx context.Context, ref SharedFSReference, nodeID string, secrets map[string]string) (*SharedFSPublish, error) {
@@ -237,16 +255,16 @@ func (c *client) PublishSharedFS(ctx context.Context, ref SharedFSReference, nod
 	}
 	api := protocols[svc.protocol]
 	receipt := &SharedFSPublish{Server: svc.ip, Port: api.port, DeviceID: svc.dataID}
-	if svc.protocol == "nfs" || svc.protocol == "smb" {
+	if svc.protocol == SharedFSNFS || svc.protocol == SharedFSSMB {
 		receipt.Share = "/" + svc.shareName()
 	} else {
 		receipt.Target = svc.targetName()
 		receipt.Initiator = sharedPrincipal(svc.protocol, nodeID, nodeIP)
 	}
-	if svc.protocol == "smb" {
+	if svc.protocol == SharedFSSMB {
 		receipt.Username = svc.smbUser()
 	}
-	if svc.protocol == "nvmeof" {
+	if svc.protocol == SharedFSNVMeOF {
 		if err := c.ensureSharedNamespace(ctx, svc, resource.text("id")); err != nil {
 			return nil, err
 		}
@@ -255,6 +273,7 @@ func (c *client) PublishSharedFS(ctx context.Context, ref SharedFSReference, nod
 	if err := c.grantSharedAccess(ctx, svc, resource.text("id"), sharedPrincipal(svc.protocol, nodeID, nodeIP), secrets); err != nil {
 		return nil, err
 	}
+
 	return receipt, nil
 }
 
@@ -263,7 +282,7 @@ func (c *client) UnpublishSharedFS(ctx context.Context, ref SharedFSReference, n
 	if err != nil {
 		return err
 	}
-	if svc.protocol == "smb" {
+	if svc.protocol == SharedFSSMB {
 		return nil
 	}
 	resource, err := c.sharedResource(ctx, svc)
@@ -271,7 +290,7 @@ func (c *client) UnpublishSharedFS(ctx context.Context, ref SharedFSReference, n
 		return err
 	}
 	ip := ""
-	if svc.protocol == "nfs" {
+	if svc.protocol == SharedFSNFS {
 		ip, err = c.sharedNode(ctx, nodeID, svc.network)
 		if err != nil {
 			return err
@@ -288,20 +307,22 @@ func (c *client) UnpublishSharedFS(ctx context.Context, ref SharedFSReference, n
 			continue
 		}
 		intent := sharedArgs{"api": api.removeACL, "resourceid": item.text("id")}
-		if svc.protocol == "nfs" {
+		if svc.protocol == SharedFSNFS {
 			intent["nfsclientpolicy"] = sharedArgs{}
 		}
+
 		return c.sharedConfigure(ctx, svc.instance.text("id"), item.text("id"), api.removeACL, sharedArgs{"id": item.text("id")}, intent)
 	}
+
 	return nil
 }
 
 func (c *client) DeleteSharedFS(ctx context.Context, ref SharedFSReference) error {
-	if ref.Mode == "sharedfs-existing" {
+	if ref.Mode == SharedFSExisting {
 		return nil
 	}
 	id := ref.ID
-	if ref.Mode == "sharedfs" && c.clusterUUID != "" {
+	if ref.Mode == SharedFSNew && c.clusterUUID != "" {
 		name := sharedName(c.clusterUUID, ref.PVCID, ref.Protocol)
 		rows, err := c.sharedList(ctx, "listSharedFileSystems", sharedArgs{"name": name})
 		if err != nil {
@@ -319,7 +340,7 @@ func (c *client) DeleteSharedFS(ctx context.Context, ref SharedFSReference) erro
 		}
 	}
 	svc, err := c.referencedSharedService(ctx, ref)
-	if errors.Is(err, ErrNotFound) && ref.Mode == "sharedfs-reuse" {
+	if errors.Is(err, ErrNotFound) && ref.Mode == SharedFSReuse {
 		_, dataErr := c.GetVolumeByID(ctx, ref.BackingID)
 		if errors.Is(dataErr, ErrNotFound) {
 			return nil
@@ -328,77 +349,94 @@ func (c *client) DeleteSharedFS(ctx context.Context, ref SharedFSReference) erro
 	if err != nil {
 		return err
 	}
-	api, ok := protocols[svc.protocol]
-	if !ok || ref.Protocol != svc.protocol {
-		return fmt.Errorf("SharedFS protocol does not match its handle")
-	}
-	resource, err := c.sharedResource(ctx, svc)
-	if err != nil && !errors.Is(err, ErrNotFound) {
+	if err := c.deleteSharedEndpoint(ctx, svc); err != nil {
 		return err
 	}
-	if resource != nil {
-		if svc.protocol == "nvmeof" {
-			ns, err := c.sharedNamespace(ctx, svc, resource.text("id"))
-			if err != nil && !errors.Is(err, ErrNotFound) {
-				return err
-			}
-			if ns != nil {
-				remove := "deleteStorageNvmeOfNamespace"
-				if err := c.sharedConfigure(ctx, svc.instance.text("id"), ns.text("id"), remove, sharedArgs{"id": ns.text("id")}, sharedArgs{"api": remove, "resourceid": ns.text("id")}); err != nil {
-					return err
-				}
-			}
-		}
-		if err := c.sharedConfigure(ctx, svc.instance.text("id"), resource.text("id"), api.remove, sharedArgs{"id": resource.text("id")}, sharedArgs{"api": api.remove, "resourceid": resource.text("id")}); err != nil {
-			return err
-		}
+	if ref.Mode == SharedFSReuse {
+		return c.deleteReusedSharedData(ctx, svc)
 	}
-	if ref.Mode == "sharedfs-reuse" {
-		vol, err := c.GetVolumeByID(ctx, ref.BackingID)
-		if errors.Is(err, ErrNotFound) {
-			return nil
-		}
-		if err != nil {
+
+	return c.destroyOwnedSharedService(ctx, svc)
+}
+
+func (c *client) deleteSharedEndpoint(ctx context.Context, svc *sharedService) error {
+	resource, err := c.sharedResource(ctx, svc)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	instance := svc.instance.text("id")
+	remove := func(api, id string) error {
+		return c.sharedConfigure(ctx, instance, id, api, sharedArgs{"id": id}, sharedArgs{"api": api, "resourceid": id})
+	}
+	if svc.protocol == SharedFSNVMeOF {
+		namespace, err := c.sharedNamespace(ctx, svc)
+		if err != nil && !errors.Is(err, ErrNotFound) {
 			return err
 		}
-		if vol.VirtualMachineID != "" {
-			api := "detachStorageServiceBackingVolume"
-			err := c.sharedConfigure(ctx, svc.instance.text("id"), ref.BackingID, api,
-				sharedArgs{"instanceid": svc.instance.text("id"), "volumeid": ref.BackingID},
-				sharedArgs{"api": api, "volumeid": ref.BackingID})
-			if err != nil {
+		if namespace != nil {
+			if err := remove("deleteStorageNvmeOfNamespace", namespace.text("id")); err != nil {
 				return err
 			}
 		}
-
-		return c.DeleteVolume(ctx, ref.BackingID)
 	}
 
+	return remove(protocols[svc.protocol].remove, resource.text("id"))
+}
+
+func (c *client) deleteReusedSharedData(ctx context.Context, svc *sharedService) error {
+	vol, err := c.GetVolumeByID(ctx, svc.dataID)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if vol.VirtualMachineID != "" {
+		api := "detachStorageServiceBackingVolume"
+		instance := svc.instance.text("id")
+		if err := c.sharedConfigure(ctx, instance, svc.dataID, api,
+			sharedArgs{"instanceid": instance, "volumeid": svc.dataID},
+			sharedArgs{"api": api, "volumeid": svc.dataID}); err != nil {
+			return err
+		}
+	}
+
+	return c.DeleteVolume(ctx, svc.dataID)
+}
+
+func (c *client) destroyOwnedSharedService(ctx context.Context, svc *sharedService) error {
+	id := svc.fs.text("id")
 	result, err := c.sharedCall(ctx, "getSharedFileSystemDeletionImpact", sharedArgs{"id": id})
 	if err != nil {
 		return err
 	}
 	var impact struct {
-		Success bool
+		Success bool `json:"success"`
 		Result  struct {
-			Fingerprint  string
+			Fingerprint  string `json:"fingerprint"`
 			SharedFSUUID string `json:"sharedfsuuid"`
-			Supported    bool
+			Supported    bool   `json:"supported"`
 			Volumes      []struct {
-				UUID, Type, Origin      string
-				Deletable, ExternalRefs bool
-			}
-		}
+				UUID         string `json:"uuid"`
+				Type         string `json:"type"`
+				Origin       string `json:"origin"`
+				Deletable    bool   `json:"deletable"`
+				ExternalRefs bool   `json:"externalrefs"`
+			} `json:"volumes"`
+		} `json:"result"`
 	}
 	if err := json.Unmarshal(result["sharedfsdeletion"], &impact); err != nil {
 		// The API response object may already have been unwrapped by the SDK.
 		if err := json.Unmarshal(result["result"], &impact.Result); err != nil {
-			return fmt.Errorf("missing SharedFS deletion impact")
+			return errors.New("missing SharedFS deletion impact")
 		}
 		impact.Success = true
 	}
 	if !impact.Success || !impact.Result.Supported || impact.Result.SharedFSUUID != id || impact.Result.Fingerprint == "" {
-		return fmt.Errorf("SharedFS deletion impact is not verified")
+		return errors.New("the SharedFS deletion impact is not verified")
 	}
 	found := false
 	for _, v := range impact.Result.Volumes {
@@ -406,13 +444,14 @@ func (c *client) DeleteSharedFS(ctx context.Context, ref SharedFSReference) erro
 			continue
 		}
 		if v.UUID != svc.dataID || !v.Deletable || v.ExternalRefs || v.Origin != "CREATED_WITH_SERVICE" {
-			return fmt.Errorf("SharedFS deletion impact includes unowned DATA")
+			return errors.New("the SharedFS deletion impact includes unowned DATA")
 		}
 		found = true
 	}
 	if !found {
-		return fmt.Errorf("SharedFS DATA was not present in deletion impact")
+		return errors.New("the SharedFS DATA was not present in deletion impact")
 	}
+
 	return c.sharedJob(ctx, "destroySharedFileSystem", sharedArgs{
 		"id": id, "forced": true, "expunge": true, "requestid": requestUUID(id + ":delete"),
 		"planfingerprint": impact.Result.Fingerprint, "confirmresource": svc.fs.text("name"), "volumepolicy": "DELETE_SELECTED",

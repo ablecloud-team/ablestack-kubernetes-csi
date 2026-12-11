@@ -23,7 +23,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -31,6 +30,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/cloud"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -39,7 +39,7 @@ import (
 var sharedExportPath = regexp.MustCompile(`^/[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
 
 func (ns *nodeServer) stageSharedVolume(ctx context.Context, req *csi.NodeStageVolumeRequest) (*csi.NodeStageVolumeResponse, error) {
-	if _, err := sharedID(req.GetVolumeId()); err != nil {
+	if _, err := sharedReference(req.GetVolumeId()); err != nil {
 		return nil, err
 	}
 	protocol := req.GetVolumeContext()[sharedProtocolKey]
@@ -57,7 +57,7 @@ func (ns *nodeServer) stageSharedVolume(ctx context.Context, req *csi.NodeStageV
 		return nil, status.Error(codes.InvalidArgument, "Invalid SharedFS server address")
 	}
 	switch protocol {
-	case "nfs", "smb":
+	case cloud.SharedFSNFS, cloud.SharedFSSMB:
 		err = ns.stageFileShare(ctx, req, protocol)
 	default:
 		err = ns.stageNetworkBlock(ctx, req, protocol)
@@ -76,8 +76,8 @@ func (ns *nodeServer) stageFileShare(ctx context.Context, req *csi.NodeStageVolu
 	}
 	server, share, port := pub["server"], pub["share"], pub["port"]
 	target := req.GetStagingTargetPath()
-	source, filesystem, options := server+":"+share, "nfs", []string{"vers=4.1", "hard", "proto=tcp", "port=" + port}
-	if protocol == "smb" {
+	source, filesystem, options := server+":"+share, cloud.SharedFSNFS, []string{"vers=4.1", "hard", "proto=tcp", "port=" + port}
+	if protocol == cloud.SharedFSSMB {
 		source, filesystem, options = "//"+server+share, "cifs", []string{"vers=3.1.1", "seal", "port=" + port}
 	}
 	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
@@ -89,6 +89,7 @@ func (ns *nodeServer) stageFileShare(ctx context.Context, req *csi.NodeStageVolu
 		if err != nil || device != source {
 			return status.Error(codes.FailedPrecondition, "Staging path has a different SharedFS source")
 		}
+
 		return nil
 	}
 	if err != nil && !os.IsNotExist(err) {
@@ -98,7 +99,7 @@ func (ns *nodeServer) stageFileShare(ctx context.Context, req *csi.NodeStageVolu
 		return status.Error(codes.Internal, "Unable to create SharedFS staging path")
 	}
 
-	if protocol == "smb" {
+	if protocol == cloud.SharedFSSMB {
 		secrets := req.GetSecrets()
 		user, password := pub["username"], secrets["password"]
 		if user == "" || password == "" || strings.ContainsAny(user+password, "\r\n\x00") {
@@ -128,6 +129,7 @@ func sharedSecretFile(contents []byte) (string, func(), error) {
 	err = errors.Join(writeErr, file.Close())
 	if err != nil {
 		cleanup()
+
 		return "", nil, err
 	}
 
@@ -135,9 +137,12 @@ func sharedSecretFile(contents []byte) (string, func(), error) {
 }
 
 type sharedSession struct {
-	Protocol, Server, Target string
-	Port, Unit               int
-	Device                   string
+	Protocol string `json:"Protocol"`
+	Server   string `json:"Server"`
+	Target   string `json:"Target"`
+	Device   string `json:"Device"`
+	Port     int    `json:"Port"`
+	Unit     int    `json:"Unit"`
 }
 
 func sharedSessionPath(staging string) string {
@@ -172,13 +177,13 @@ func writeSharedSession(staging string, session sharedSession) error {
 }
 
 func (ns *nodeServer) publishSharedNode(ctx context.Context, req *csi.NodePublishVolumeRequest) (*csi.NodePublishVolumeResponse, error) {
-	if _, err := sharedID(req.GetVolumeId()); err != nil {
+	if _, err := sharedReference(req.GetVolumeId()); err != nil {
 		return nil, err
 	}
 	route := req.GetVolumeContext()[sharedProtocolKey]
 	staging, target := req.GetStagingTargetPath(), req.GetTargetPath()
-	cap := req.GetVolumeCapability()
-	if !sharedCapabilities(route, []*csi.VolumeCapability{cap}) || staging == "" || target == "" {
+	capability := req.GetVolumeCapability()
+	if !sharedCapabilities(route, []*csi.VolumeCapability{capability}) || staging == "" || target == "" {
 		return nil, status.Error(codes.InvalidArgument, "Invalid SharedFS publication parameters")
 	}
 	mounted, err := ns.isMounted(ctx, target)
@@ -190,22 +195,12 @@ func (ns *nodeServer) publishSharedNode(ctx context.Context, req *csi.NodePublis
 	}
 
 	source := staging
-	if cap.GetBlock() != nil {
-		session, err := readSharedSession(staging)
-		if err != nil || session.Protocol != route {
-			return nil, status.Error(codes.FailedPrecondition, "SharedFS block session is not staged")
-		}
-		device, err := findSharedDevice(session)
-		if err != nil || device != session.Device {
-			return nil, status.Error(codes.FailedPrecondition, "SharedFS staged device identity changed")
+	if capability.GetBlock() != nil {
+		device, err := ns.prepareSharedBlockTarget(staging, target, route)
+		if err != nil {
+			return nil, err
 		}
 		source = device
-		if err := ns.mounter.MakeDir(filepath.Dir(target)); err != nil {
-			return nil, status.Error(codes.Internal, "Unable to create the SharedFS block parent path")
-		}
-		if err := ns.mounter.MakeFile(target); err != nil && !os.IsExist(err) {
-			return nil, status.Error(codes.Internal, "Unable to create the SharedFS block publication path")
-		}
 	} else if err := ns.mounter.MakeDir(target); err != nil {
 		return nil, status.Error(codes.Internal, "Unable to create the SharedFS publication path")
 	}
@@ -220,8 +215,27 @@ func (ns *nodeServer) publishSharedNode(ctx context.Context, req *csi.NodePublis
 	return &csi.NodePublishVolumeResponse{}, nil
 }
 
+func (ns *nodeServer) prepareSharedBlockTarget(staging, target, protocol string) (string, error) {
+	session, err := readSharedSession(staging)
+	if err != nil || session.Protocol != protocol {
+		return "", status.Error(codes.FailedPrecondition, "SharedFS block session is not staged")
+	}
+	device, err := findSharedDevice(session)
+	if err != nil || device != session.Device {
+		return "", status.Error(codes.FailedPrecondition, "SharedFS staged device identity changed")
+	}
+	if err := ns.mounter.MakeDir(filepath.Dir(target)); err != nil {
+		return "", status.Error(codes.Internal, "Unable to create the SharedFS block parent path")
+	}
+	if err := ns.mounter.MakeFile(target); err != nil && !os.IsExist(err) {
+		return "", status.Error(codes.Internal, "Unable to create the SharedFS block publication path")
+	}
+
+	return device, nil
+}
+
 func (ns *nodeServer) unstageSharedVolume(ctx context.Context, req *csi.NodeUnstageVolumeRequest) (*csi.NodeUnstageVolumeResponse, error) {
-	if _, err := sharedID(req.GetVolumeId()); err != nil {
+	if _, err := sharedReference(req.GetVolumeId()); err != nil {
 		return nil, err
 	}
 	target := req.GetStagingTargetPath()
@@ -254,8 +268,14 @@ func (ns *nodeServer) unstageSharedVolume(ctx context.Context, req *csi.NodeUnst
 }
 
 func verifySharedDeviceSession(s sharedSession) error {
-	if s.Protocol != "iscsi" && s.Protocol != "nvmeof" {
-		return fmt.Errorf("invalid SharedFS block protocol")
+	if s.Protocol != cloud.SharedFSISCSI && s.Protocol != cloud.SharedFSNVMeOF {
+		return errors.New("invalid SharedFS block protocol")
 	}
+	ip, err := netip.ParseAddr(s.Server)
+	if err != nil || !ip.Is4() || ip.IsUnspecified() || ip.IsLoopback() || ip.IsMulticast() ||
+		!sharedTargetName.MatchString(s.Target) || s.Port < 1 || s.Port > 65535 || s.Unit < 0 {
+		return errors.New("invalid SharedFS block session")
+	}
+
 	return nil
 }

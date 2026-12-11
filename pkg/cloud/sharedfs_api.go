@@ -21,7 +21,7 @@ package cloud
 
 import (
 	"context"
-	"crypto/md5" // UUID v3 is a request identity, not a cryptographic authentication check.
+	"crypto/md5" // #nosec G501 -- required for UUID v3 request IDs, never used for authentication.
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,8 +34,10 @@ import (
 	"github.com/ablecloud-team/ablestack-mold-go/v2/cloudstack"
 )
 
-type sharedArgs map[string]interface{}
-type sharedReply map[string]json.RawMessage
+type (
+	sharedArgs  map[string]interface{}
+	sharedReply map[string]json.RawMessage
+)
 
 func (r sharedReply) text(key string) string {
 	var s string
@@ -67,7 +69,7 @@ func (c *client) sharedCall(ctx context.Context, api string, args sharedArgs) (s
 		CustomRequest(string, *cloudstack.CustomServiceParams, interface{}) error
 	})
 	if !ok {
-		return nil, fmt.Errorf("Mold custom API unavailable")
+		return nil, errors.New("the Mold custom API unavailable")
 	}
 	p := &cloudstack.CustomServiceParams{}
 	for key, value := range args {
@@ -82,10 +84,12 @@ func (c *client) sharedCall(ctx context.Context, api string, args sharedArgs) (s
 	if err := http.CustomRequest(api, p, &result); err != nil {
 		// Storage configuration operations may contain authentication values.
 		if sensitiveSharedArgs(args) {
-			return nil, fmt.Errorf("Mold %s authentication configuration failed", api)
+			return nil, fmt.Errorf("the Mold %s authentication configuration failed", api)
 		}
-		return nil, fmt.Errorf("Mold %s request failed: %w", api, storageAPIError(err))
+
+		return nil, fmt.Errorf("the Mold %s request failed: %w", api, storageAPIError(err))
 	}
+
 	return result, nil
 }
 
@@ -95,6 +99,7 @@ func sensitiveSharedArgs(args sharedArgs) bool {
 			return true
 		}
 	}
+
 	return false
 }
 
@@ -108,6 +113,7 @@ func (c *client) sharedList(ctx context.Context, api string, args sharedArgs) ([
 			return result.rows(key), nil
 		}
 	}
+
 	return nil, nil
 }
 
@@ -132,6 +138,7 @@ func requestUUID(name string) string {
 	sum := md5.Sum([]byte(name)) // #nosec G401 -- matches Java UUID.nameUUIDFromBytes for the creation journal.
 	sum[6] = (sum[6] & 0x0f) | 0x30
 	sum[8] = (sum[8] & 0x3f) | 0x80
+
 	return fmt.Sprintf("%x-%x-%x-%x-%x", sum[:4], sum[4:6], sum[6:8], sum[8:10], sum[10:])
 }
 
@@ -143,13 +150,14 @@ func (c *client) sharedJob(ctx context.Context, api string, args sharedArgs) err
 	if job := result.text("jobid"); job != "" {
 		_, err := c.GetAsyncJobResult(job, 8)
 		if errors.Is(err, cloudstack.AsyncTimeoutErr) {
-			return fmt.Errorf("Mold %s job is still running", api)
+			return fmt.Errorf("the Mold %s job is still running", api)
 		}
 		if err != nil {
 			if sensitiveSharedArgs(args) {
-				return fmt.Errorf("Mold %s authentication job failed", api)
+				return fmt.Errorf("the Mold %s authentication job failed", api)
 			}
-			return fmt.Errorf("Mold %s job failed: %w", api, storageAPIError(err))
+
+			return fmt.Errorf("the Mold %s job failed: %w", api, storageAPIError(err))
 		}
 	}
 
@@ -157,54 +165,59 @@ func (c *client) sharedJob(ctx context.Context, api string, args sharedArgs) err
 }
 
 func (c *client) sharedConfigure(ctx context.Context, instance, key, api string, args, intent sharedArgs) error {
-	preflight, _ := json.Marshal(intent)
+	preflight, err := json.Marshal(intent)
+	if err != nil {
+		return fmt.Errorf("encode the Mold %s intent: %w", api, err)
+	}
 	report, err := c.sharedCall(ctx, "preflightStorageServiceConfiguration", sharedArgs{"instanceid": instance, "intent": string(preflight)})
 	if err != nil {
 		return err
 	}
 	var observation struct {
-		Status      string
-		Revision    int64
-		Fingerprint string
+		Status      string `json:"status"`
+		Revision    int64  `json:"revision"`
+		Fingerprint string `json:"fingerprint"`
 		Checks      []struct {
-			Code     string
-			Blocking bool
-		}
+			Code     string `json:"code"`
+			Blocking bool   `json:"blocking"`
+		} `json:"checks"`
 		Impact struct {
 			AckRequired bool `json:"ackrequired"`
-		}
+		} `json:"impact"`
 	}
 	if err := json.Unmarshal(report["configurationpreflight"], &observation); err != nil {
-		return fmt.Errorf("Mold %s returned no configuration observation", api)
+		return fmt.Errorf("the Mold %s returned no configuration observation", api)
 	}
 	for _, check := range observation.Checks {
 		if check.Blocking {
-			return fmt.Errorf("Mold %s preflight is blocked: %s", api, check.Code)
+			return fmt.Errorf("the Mold %s preflight is blocked: %s", api, check.Code)
 		}
 	}
 	if observation.Status != "READY" {
-		return fmt.Errorf("Mold %s configuration is not ready", api)
+		return fmt.Errorf("the Mold %s configuration is not ready", api)
 	}
 	args = maps.Clone(args)
 	args["expectedrevision"] = observation.Revision
 	args["requestid"] = requestUUID(instance + ":" + api + ":" + key + ":" + strconv.FormatInt(observation.Revision, 10))
 	if observation.Impact.AckRequired {
 		if observation.Fingerprint == "" {
-			return fmt.Errorf("Mold %s returned no impact fingerprint", api)
+			return fmt.Errorf("the Mold %s returned no impact fingerprint", api)
 		}
 		args["impactack"] = observation.Fingerprint
 	}
+
 	return c.sharedJob(ctx, api, args)
 }
 
 func (c *client) clusterForSharedFS(ctx context.Context, networkID string) (sharedReply, error) {
 	if c.clusterUUID == "" {
-		return nil, fmt.Errorf("SharedFS requires a CKS cluster UUID")
+		return nil, errors.New("the SharedFS requires a CKS cluster UUID")
 	}
 	rows, err := c.sharedList(ctx, "listKubernetesClusters", sharedArgs{"id": c.clusterUUID})
 	if err != nil {
 		return nil, err
 	}
+
 	return oneShared(rows, "networkid", networkID)
 }
 
@@ -218,7 +231,7 @@ func (c *client) CreateSharedFS(ctx context.Context, req SharedFSRequest) (*Shar
 		return nil, err
 	}
 	if len(req.AllowedZones) != 0 && !slices.Contains(req.AllowedZones, cluster.text("zoneid")) {
-		return nil, fmt.Errorf("The CKS zone is outside the requested SharedFS topology")
+		return nil, errors.New("the CKS zone is outside the requested SharedFS topology")
 	}
 	if req.ExistingSharedFSID != "" {
 		return c.createSharedDataVolume(ctx, req, cluster)
@@ -252,8 +265,8 @@ func (c *client) CreateSharedFS(ctx context.Context, req SharedFSRequest) (*Shar
 	if err != nil {
 		return nil, err
 	}
-	if fs.text("state") != "Ready" || fs.text("volumeid") == "" || fs.text("virtualmachineid") == "" {
-		return nil, fmt.Errorf("Mold SharedFS %s is not ready", fs.text("id"))
+	if fs.text("state") != sharedReady || fs.text("volumeid") == "" || fs.text("virtualmachineid") == "" {
+		return nil, fmt.Errorf("the Mold SharedFS %s is not ready", fs.text("id"))
 	}
 	volume, err := c.GetVolumeByID(ctx, fs.text("volumeid"))
 	if err != nil {
@@ -276,16 +289,17 @@ func (c *client) createSharedDataVolume(ctx context.Context, req SharedFSRequest
 	if err != nil {
 		return nil, err
 	}
-	if svc.network != req.NetworkID || svc.fs.text("state") != "Ready" {
-		return nil, fmt.Errorf("Existing SharedFS is not ready in the requested network")
+	if svc.network != req.NetworkID || svc.fs.text("state") != sharedReady {
+		return nil, errors.New("the existing SharedFS is not ready in the requested network")
 	}
 	name := sharedDataName(cluster.text("id"), req.Name)
 	zone := cluster.text("zoneid")
 	read := func() (sharedReply, error) {
-		rows, err := c.sharedList(ctx, "listVolumes", sharedArgs{"name": name, "zoneid": zone, "type": "DATADISK"})
+		rows, err := c.sharedList(ctx, sharedListVolumes, sharedArgs{"name": name, "zoneid": zone, "type": "DATADISK"})
 		if err != nil {
 			return nil, err
 		}
+
 		return oneShared(rows, "name", name)
 	}
 	vol, err := read()
@@ -312,7 +326,7 @@ func (c *client) referencedSharedService(ctx context.Context, ref SharedFSRefere
 	if err != nil {
 		return nil, err
 	}
-	if ref.Mode == "sharedfs" {
+	if ref.Mode == SharedFSNew {
 		name := sharedName(c.clusterUUID, ref.PVCID, ref.Protocol)
 		if svc.protocol != ref.Protocol || (c.clusterUUID != "" && svc.fs.text("name") != name) {
 			return nil, ErrAlreadyExists
@@ -327,18 +341,18 @@ func (c *client) referencedSharedService(ctx context.Context, ref SharedFSRefere
 		return nil, err
 	}
 	if backing.VirtualMachineID != "" && backing.VirtualMachineID != svc.fs.text("virtualmachineid") {
-		return nil, fmt.Errorf("SharedFS DATA is attached to another VM")
+		return nil, errors.New("the SharedFS DATA is attached to another VM")
 	}
-	if ref.Mode == "sharedfs-existing" && backing.VirtualMachineID != svc.fs.text("virtualmachineid") {
-		return nil, fmt.Errorf("Existing PV DATA is not attached to the specified SharedFS")
+	if ref.Mode == SharedFSExisting && backing.VirtualMachineID != svc.fs.text("virtualmachineid") {
+		return nil, errors.New("the existing PV DATA is not attached to the specified SharedFS")
 	}
-	if ref.Mode == "sharedfs-reuse" {
+	if ref.Mode == SharedFSReuse {
 		cluster, err := c.clusterForSharedFS(ctx, svc.network)
 		if err != nil {
 			return nil, err
 		}
 		if backing.Name != sharedDataName(cluster.text("id"), ref.PVCID) {
-			return nil, fmt.Errorf("SharedFS DATA does not belong to this PVC")
+			return nil, errors.New("the SharedFS DATA does not belong to this PVC")
 		}
 	}
 	svc.protocol = ref.Protocol
@@ -383,13 +397,15 @@ func (c *client) sharedService(ctx context.Context, id string) (*sharedService, 
 	}
 	nics := vm.rows("nic")
 	if len(nics) != 1 {
-		return nil, fmt.Errorf("SharedFS service must have one storage NIC")
+		return nil, errors.New("the SharedFS service must have one storage NIC")
 	}
 	parts := strings.Split(fs.text("name"), "-")
 	protocol := parts[len(parts)-1]
 
-	return &sharedService{fs: fs, instance: instance, ip: nics[0].text("ipaddress"),
-		protocol: protocol, network: nics[0].text("networkid")}, nil
+	return &sharedService{
+		fs: fs, instance: instance, ip: nics[0].text("ipaddress"),
+		protocol: protocol, network: nics[0].text("networkid"),
+	}, nil
 }
 
 func (c *client) sharedNode(ctx context.Context, nodeID, network string) (string, error) {
@@ -405,12 +421,13 @@ func (c *client) sharedNode(ctx context.Context, nodeID, network string) (string
 	if err != nil {
 		return "", err
 	}
+
 	return nic.text("ipaddress"), nil
 }
 
 func (c *client) ensureSharedProtocol(ctx context.Context, svc *sharedService) error {
 	protocol := strings.ToUpper(svc.protocol)
-	if svc.protocol == "nvmeof" {
+	if svc.protocol == SharedFSNVMeOF {
 		protocol = "NVME_OF"
 	}
 	instance := svc.instance.text("id")
@@ -423,7 +440,7 @@ func (c *client) ensureSharedProtocol(ctx context.Context, svc *sharedService) e
 			return nil
 		}
 	}
-	if svc.protocol == "nvmeof" {
+	if svc.protocol == SharedFSNVMeOF {
 		api := "prepareStorageServiceNvmeOfVm"
 		if err := c.sharedJob(ctx, api, sharedArgs{"instanceid": instance, "engine": "KERNEL_NVMET", "transport": "tcp", "validateonly": true}); err != nil {
 			return err
@@ -431,7 +448,7 @@ func (c *client) ensureSharedProtocol(ctx context.Context, svc *sharedService) e
 	}
 	api := "enableStorageServiceProtocol"
 	params := sharedArgs{"instanceid": instance, "protocol": protocol}
-	if svc.protocol == "nfs" {
+	if svc.protocol == SharedFSNFS {
 		params["protocolmode"] = "V4_ONLY"
 	}
 
@@ -451,8 +468,9 @@ func (c *client) sharedClients(ctx context.Context, svc *sharedService) (string,
 		}
 	}
 	if len(ips) == 0 {
-		return "", fmt.Errorf("No registered SharedFS clients")
+		return "", errors.New("no registered SharedFS clients")
 	}
 	sort.Strings(ips)
+
 	return strings.Join(ips, ","), nil
 }
