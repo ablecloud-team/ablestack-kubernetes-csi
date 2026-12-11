@@ -25,6 +25,16 @@ Mold SharedFS의 기존 export는 `nfs.csi.k8s.io`가 제공하는 정적 RWX PV
 
 192 폐쇄망에서 Kubernetes NFS CSI v4.13.6을 사용해 두 워커의 NFSv4.1 읽기·쓰기, root squash, 워커 IP ACL과 재연결을 검증했다. [공식 NFS CSI 릴리즈](https://github.com/kubernetes-csi/csi-driver-nfs/releases/tag/v4.13.6) · [검증 이슈 #2203](https://github.com/ablecloud-team/ablestack-cloud/issues/2203)
 
+### 전용 export에서 동적 PVC를 회수하는 계약
+
+[동적 StorageClass와 소유권 정책 예제](../../examples/k8s/sharedfs-managed-ownership.yaml)는 하나의 전용 export를 Kubernetes 네임스페이스에 등록한다. Kubernetes NFS CSI 컨트롤러와 `ValidatingAdmissionPolicy`가 있는 클러스터에 적용한다. [Kubernetes 정책 문서](https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/) · [NFS CSI v4.13.6 파라미터](https://github.com/kubernetes-csi/csi-driver-nfs/blob/v4.13.6/docs/driver-parameters.md)
+
+- 등록 전에 Mold에서 export UUID, backing 볼륨 UUID, NFSv4 pseudo path와 소유 프로젝트 UUID를 대조한다. 계정 소유 export의 경우 `scopeType: account`와 계정 UUID를 등록한다. 등록 객체와 StorageClass는 스토리지 관리자가 관리하고, 동적 할당용 export는 지정한 네임스페이스에 전용으로 할당한다.
+- 새 파일시스템 RWX PVC는 지정한 네임스페이스에서 만들 수 있다. PVC의 UID가 `pvc-<UID>` PV 이름 및 전용 export의 하위 디렉터리를 결정한다. 재시도에서 같은 UID를 사용한다. 이 StorageClass는 VolumeSnapshot과 PVC 복제 요청을 거부한다.
+- `Delete` PV 생성은 등록된 NFS 컨트롤러 서비스 계정, PVC UID, StorageClass 및 CSI 볼륨 핸들이 일치할 때만 허용한다. 기존 PV를 `Retain`에서 `Delete`로 바꾸거나 다른 PVC로 소유권을 넘길 수 없다. 이 정책의 적용 대상은 NFS CSI PV다.
+- `Delete`는 PVC가 만든 하위 디렉터리를 회수한다. Mold export, backing 볼륨과 인접 디렉터리는 남는다. 마지막 PVC를 정리할 때까지 등록된 export와 StorageClass를 유지한다.
+- Mold의 quota 필드는 export에 적용된다. 동적 PVC의 요청 용량은 하위 디렉터리 쿼터를 생성하지 않는다. 192에서 1 MiB PVC에 2 MiB를 써서 이 동작을 확인했다.
+
 ## ISO에 전달할 산출물
 
 Mold SHA256 인증을 유지하고 최소 볼륨·스냅샷 권한을 검증한다. 검증 완료한 driver와 sidecar 이미지 digest, manifest, snapshot CRD, profile 및 체크섬을 동일한 릴리즈에 게시하고 Kubernetes ISO에서 그 릴리즈를 고정해 소비한다.
