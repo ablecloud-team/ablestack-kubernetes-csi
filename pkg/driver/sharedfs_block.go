@@ -40,9 +40,11 @@ import (
 )
 
 var (
-	sharedTargetName = regexp.MustCompile(`^(iqn|nqn)\.[a-z0-9][a-z0-9.:-]{8,220}$`)
-	sharedAuthValue  = regexp.MustCompile(`^[A-Za-z0-9_+/:=-]{1,192}$`)
-	iscsiControl     sync.Mutex
+	nvmeNamespaceName  = regexp.MustCompile(`^nvme[0-9]+n[0-9]+$`)
+	nvmeControllerName = regexp.MustCompile(`^nvme[0-9]+$`)
+	sharedTargetName   = regexp.MustCompile(`^(iqn|nqn)\.[a-z0-9][a-z0-9.:-]{8,220}$`)
+	sharedAuthValue    = regexp.MustCompile(`^[A-Za-z0-9_+/:=-]{1,192}$`)
+	iscsiControl       sync.Mutex
 )
 
 func (s sharedSession) portal() string {
@@ -170,32 +172,62 @@ func findSharedDevice(s sharedSession) (string, error) {
 	}
 	devices, _ := filepath.Glob("/sys/class/block/nvme*n*")
 	for _, path := range devices {
+		name := filepath.Base(path)
+		if !nvmeNamespaceName.MatchString(name) || readTrimmed(filepath.Join(path, "nsid")) != strconv.Itoa(s.Unit) {
+			continue
+		}
 		resolved, err := filepath.EvalSymlinks(path)
-		if err != nil || strings.Contains(filepath.Base(path), "p") ||
-			readTrimmed(filepath.Join(path, "nsid")) != strconv.Itoa(s.Unit) {
+		if err != nil || !matchesNVMeEndpoint(filepath.Dir(resolved), s) {
 			continue
 		}
-		controller := filepath.Dir(resolved)
-		if readTrimmed(filepath.Join(controller, "subsysnqn")) != s.Target {
-			continue
-		}
-		addr := strings.Split(readTrimmed(filepath.Join(controller, "address")), ",")
-		var ip, port string
-		for _, value := range addr {
-			switch {
-			case strings.HasPrefix(value, "traddr="):
-				ip = strings.TrimPrefix(value, "traddr=")
-			case strings.HasPrefix(value, "trsvcid="):
-				port = strings.TrimPrefix(value, "trsvcid=")
-			}
-		}
-		device := "/dev/" + filepath.Base(path)
-		if ip == s.Server && port == strconv.Itoa(s.Port) && blockDevice(device) {
+		device := "/dev/" + name
+		if blockDevice(device) {
 			return device, nil
 		}
 	}
 
 	return "", os.ErrNotExist
+}
+
+// A namespace is under the controller with multipathing disabled and under a
+// virtual subsystem when the kernel's native NVMe multipathing is enabled.
+func matchesNVMeEndpoint(parent string, session sharedSession) bool {
+	if readTrimmed(filepath.Join(parent, "subsysnqn")) != session.Target {
+		return false
+	}
+	if matchesNVMeAddress(parent, session) {
+		return true
+	}
+	children, err := os.ReadDir(parent)
+	if err != nil {
+		return false
+	}
+	for _, child := range children {
+		if nvmeControllerName.MatchString(child.Name()) && matchesNVMeAddress(filepath.Join(parent, child.Name()), session) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func matchesNVMeAddress(controller string, session sharedSession) bool {
+	wantPort := strconv.Itoa(session.Port)
+	var address, port string
+	fields := strings.FieldsFunc(readTrimmed(filepath.Join(controller, "address")), func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t'
+	})
+	for _, field := range fields {
+		k, v, _ := strings.Cut(field, "=")
+		switch k {
+		case "traddr":
+			address = v
+		case "trsvcid":
+			port = v
+		}
+	}
+
+	return address == session.Server && port == wantPort
 }
 
 func blockDevice(path string) bool {
