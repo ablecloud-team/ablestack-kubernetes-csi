@@ -392,12 +392,22 @@ func (c *client) deleteReusedSharedData(ctx context.Context, svc *sharedService)
 		return err
 	}
 	if vol.VirtualMachineID != "" {
-		api := "detachStorageServiceBackingVolume"
 		instance := svc.instance.text("id")
-		if err := c.sharedConfigure(ctx, instance, svc.dataID, api,
-			sharedArgs{"instanceid": instance, "volumeid": svc.dataID},
-			sharedArgs{"api": api, "volumeid": svc.dataID}); err != nil {
+		if err := c.sharedJob(ctx, "detachStorageServiceBackingVolume",
+			sharedArgs{"instanceid": instance, "volumeid": svc.dataID}); err != nil {
 			return err
+		}
+		// Mold validates that the volume is unused during detach. Confirm that the
+		// job released the backing volume before passing it to DeleteVolume.
+		vol, err = c.GetVolumeByID(ctx, svc.dataID)
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if vol.VirtualMachineID != "" {
+			return errors.New("the SharedFS DATA is still attached after the Mold detach job")
 		}
 	}
 
