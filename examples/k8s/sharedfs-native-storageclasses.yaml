@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: Apache-2.0
+# Licensed under the Apache License, Version 2.0.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: mold-sharedfs-nfs
+provisioner: csi.cloudstack.apache.org
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Delete
+allowVolumeExpansion: false
+parameters:
+  csi.cloudstack.apache.org/backend: "sharedfs"
+  csi.cloudstack.apache.org/protocol: "nfs"
+  csi.cloudstack.apache.org/network-id: "REPLACE-WITH-CKS-NETWORK-UUID"
+  csi.cloudstack.apache.org/service-offering-id: "REPLACE-WITH-SHAREDFS-COMPUTE-OFFERING-UUID"
+  csi.cloudstack.apache.org/disk-offering-id: "REPLACE-WITH-DATA-DISK-OFFERING-UUID"
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: mold-sharedfs-smb
+provisioner: csi.cloudstack.apache.org
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Delete
+allowVolumeExpansion: false
+parameters:
+  csi.cloudstack.apache.org/backend: "sharedfs"
+  csi.cloudstack.apache.org/protocol: "smb"
+  csi.cloudstack.apache.org/network-id: "REPLACE-WITH-CKS-NETWORK-UUID"
+  csi.cloudstack.apache.org/service-offering-id: "REPLACE-WITH-SHAREDFS-COMPUTE-OFFERING-UUID"
+  csi.cloudstack.apache.org/disk-offering-id: "REPLACE-WITH-DATA-DISK-OFFERING-UUID"
+  csi.storage.k8s.io/node-stage-secret-name: "${pv.name}"
+  csi.storage.k8s.io/node-stage-secret-namespace: "mold-csi-auth"
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: mold-sharedfs-iscsi
+provisioner: csi.cloudstack.apache.org
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Delete
+allowVolumeExpansion: false
+parameters:
+  csi.cloudstack.apache.org/backend: "sharedfs"
+  csi.cloudstack.apache.org/protocol: "iscsi"
+  csi.cloudstack.apache.org/network-id: "REPLACE-WITH-CKS-NETWORK-UUID"
+  csi.cloudstack.apache.org/service-offering-id: "REPLACE-WITH-SHAREDFS-COMPUTE-OFFERING-UUID"
+  csi.cloudstack.apache.org/disk-offering-id: "REPLACE-WITH-DATA-DISK-OFFERING-UUID"
+  csi.storage.k8s.io/node-stage-secret-name: "${pv.name}"
+  csi.storage.k8s.io/node-stage-secret-namespace: "mold-csi-auth"
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: mold-sharedfs-nvmeof
+provisioner: csi.cloudstack.apache.org
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Delete
+allowVolumeExpansion: false
+parameters:
+  csi.cloudstack.apache.org/backend: "sharedfs"
+  csi.cloudstack.apache.org/protocol: "nvmeof"
+  csi.cloudstack.apache.org/network-id: "REPLACE-WITH-CKS-NETWORK-UUID"
+  csi.cloudstack.apache.org/service-offering-id: "REPLACE-WITH-SHAREDFS-COMPUTE-OFFERING-UUID"
+  csi.cloudstack.apache.org/disk-offering-id: "REPLACE-WITH-DATA-DISK-OFFERING-UUID"
+  csi.storage.k8s.io/node-stage-secret-name: "${pv.name}"
+  csi.storage.k8s.io/node-stage-secret-namespace: "mold-csi-auth"
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: mold-sharedfs-smb-reuse
+provisioner: csi.cloudstack.apache.org
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Delete
+allowVolumeExpansion: false
+parameters:
+  csi.cloudstack.apache.org/backend: "sharedfs"
+  csi.cloudstack.apache.org/protocol: "smb"
+  csi.cloudstack.apache.org/network-id: "REPLACE-WITH-CKS-NETWORK-UUID"
+  csi.cloudstack.apache.org/existing-sharedfs-id: "REPLACE-WITH-EXISTING-SHAREDFS-UUID"
+  csi.cloudstack.apache.org/disk-offering-id: "REPLACE-WITH-DATA-DISK-OFFERING-UUID"
+  csi.storage.k8s.io/node-stage-secret-name: "${pv.name}"
+  csi.storage.k8s.io/node-stage-secret-namespace: "mold-csi-auth"

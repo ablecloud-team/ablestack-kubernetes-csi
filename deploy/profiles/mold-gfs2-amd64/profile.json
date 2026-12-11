@@ -10,7 +10,7 @@
   },
   "qualification": "europa-gfs2-representative-runtime-and-official-sdk-build",
   "files": {
-    "manifest.yaml": "bc1a9389f2888bb920684c9b4e70b7d980c9432a86426a1a333e990894e8e598",
+    "manifest.yaml": "72ed735f3e44078ac4d767cfecba85cf83c533bc10ce4cd01516c42a9f2fa035",
     "snapshot-crds.yaml": "d27e8aff5361dc85a4e5e09ea65194f54f4a567c2a50698a939bcf0149a4b841"
   },
   "images": {

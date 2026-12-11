@@ -117,7 +117,8 @@ func storageAPIError(err error) error {
 // client is the implementation of Interface.
 type client struct {
 	*cloudstack.CloudStackClient
-	projectID string // Used by some specific cloudstack api calls
+	projectID   string // Used by some specific cloudstack api calls
+	clusterUUID string
 }
 
 // New creates a new cloud connector, given its configuration.
@@ -131,5 +132,5 @@ func New(config *Config) Interface {
 		klog.Background().V(2).Info("Set projectID to cloud connector", "projectID", config.ProjectID)
 	}
 
-	return &client{csClient, config.ProjectID}
+	return &client{CloudStackClient: csClient, projectID: config.ProjectID, clusterUUID: config.ClusterUUID}
 }

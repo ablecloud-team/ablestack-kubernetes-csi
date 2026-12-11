@@ -37,6 +37,10 @@ RUN apk add --no-cache \
     blkid \
     mount \
     umount \
+    nfs-utils \
+    cifs-utils \
+    open-iscsi \
+    nvme-cli \
     # Provides udevadm for device path detection \
     udev
 

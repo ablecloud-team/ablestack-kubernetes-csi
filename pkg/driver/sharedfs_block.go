@@ -1,0 +1,308 @@
+//
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+//
+
+package driver
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/container-storage-interface/spec/lib/go/csi"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+var (
+	sharedTargetName = regexp.MustCompile(`^(iqn|nqn)\.[a-z0-9][a-z0-9.:-]{8,220}$`)
+	sharedAuthValue  = regexp.MustCompile(`^[A-Za-z0-9_+/:=-]{1,192}$`)
+	iscsiControl     sync.Mutex
+)
+
+func (s sharedSession) portal() string {
+	return net.JoinHostPort(s.Server, strconv.Itoa(s.Port))
+}
+
+func (ns *nodeServer) stageNetworkBlock(ctx context.Context, req *csi.NodeStageVolumeRequest, protocol string) error {
+	pub := req.GetPublishContext()
+	port, portErr := strconv.Atoi(pub["port"])
+	unit, unitErr := strconv.Atoi(pub["unit"])
+	if portErr != nil || unitErr != nil || port < 1 || port > 65535 || unit < 0 ||
+		!sharedTargetName.MatchString(pub["target"]) || !sharedTargetName.MatchString(pub["initiator"]) {
+		return status.Error(codes.InvalidArgument, "Invalid SharedFS block endpoint")
+	}
+	session := sharedSession{Protocol: protocol, Server: pub["server"], Target: pub["target"], Port: port, Unit: unit}
+	target := req.GetStagingTargetPath()
+	previous, err := readSharedSession(target)
+	if err == nil {
+		if previous.Protocol != session.Protocol || previous.Server != session.Server || previous.Target != session.Target ||
+			previous.Port != session.Port || previous.Unit != session.Unit {
+			return status.Error(codes.FailedPrecondition, "SharedFS block endpoint changed after staging")
+		}
+		session.Device = previous.Device
+	} else if !os.IsNotExist(err) {
+		return status.Error(codes.FailedPrecondition, "SharedFS session record is invalid")
+	}
+	device, err := findSharedDevice(session)
+	if err != nil {
+		if err := writeSharedSession(target, session); err != nil {
+			return status.Error(codes.Internal, "Unable to record SharedFS session intent")
+		}
+		if err := connectSharedDevice(ctx, session, pub["initiator"], pub["node-id"], req.GetSecrets()); err != nil {
+			return err
+		}
+		device, err = waitForSharedDevice(ctx, session)
+		if err != nil {
+			return status.Error(codes.Unavailable, "SharedFS target device is not available")
+		}
+	}
+	if session.Device != "" && session.Device != device {
+		return status.Error(codes.FailedPrecondition, "SharedFS staged device changed")
+	}
+	session.Device = device
+	if err := writeSharedSession(target, session); err != nil {
+		return status.Error(codes.Internal, "Unable to persist SharedFS device identity")
+	}
+	if req.GetVolumeCapability().GetBlock() != nil {
+		return nil
+	}
+	mounted, err := ns.isMounted(ctx, target)
+	if mounted {
+		source, _, err := ns.mounter.GetDeviceName(target)
+		if err != nil || source != device {
+			return status.Error(codes.FailedPrecondition, "Staging path is mounted to a different device")
+		}
+		return nil
+	}
+	if err != nil && !os.IsNotExist(err) {
+		return status.Error(codes.Internal, "Unable to inspect SharedFS staging path")
+	}
+	filesystem := req.GetVolumeCapability().GetMount().GetFsType()
+	if filesystem == "" {
+		filesystem = defaultFsType
+	}
+	if _, valid := ValidFSTypes[filesystem]; !valid {
+		return status.Error(codes.InvalidArgument, "Unsupported filesystem for SharedFS block volume")
+	}
+	if err := ns.mounter.MakeDir(target); err != nil {
+		return status.Error(codes.Internal, "Unable to create SharedFS staging path")
+	}
+	if err := ns.mounter.FormatAndMount(device, target, filesystem, req.GetVolumeCapability().GetMount().GetMountFlags()); err != nil {
+		return status.Error(codes.Internal, "Unable to mount the SharedFS block device")
+	}
+
+	return nil
+}
+
+func waitForSharedDevice(ctx context.Context, session sharedSession) (string, error) {
+	deadline := time.NewTimer(15 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if dev, err := findSharedDevice(session); err == nil {
+			return dev, nil
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-deadline.C:
+			return "", os.ErrNotExist
+		case <-ticker.C:
+		}
+	}
+}
+
+func findSharedDevice(s sharedSession) (string, error) {
+	if err := verifySharedDeviceSession(s); err != nil {
+		return "", err
+	}
+	if s.Protocol == "iscsi" {
+		dev, err := filepath.EvalSymlinks("/dev/disk/by-path/ip-" + s.portal() + "-iscsi-" + s.Target + "-lun-" + strconv.Itoa(s.Unit))
+		if err == nil && strings.HasPrefix(dev, "/dev/") && blockDevice(dev) {
+			return dev, nil
+		}
+
+		return "", os.ErrNotExist
+	}
+	devices, _ := filepath.Glob("/sys/class/block/nvme*n*")
+	for _, path := range devices {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil || strings.Contains(filepath.Base(path), "p") ||
+			readTrimmed(filepath.Join(path, "nsid")) != strconv.Itoa(s.Unit) {
+			continue
+		}
+		controller := filepath.Dir(resolved)
+		if readTrimmed(filepath.Join(controller, "subsysnqn")) != s.Target {
+			continue
+		}
+		addr := strings.Split(readTrimmed(filepath.Join(controller, "address")), ",")
+		var ip, port string
+		for _, value := range addr {
+			switch {
+			case strings.HasPrefix(value, "traddr="):
+				ip = strings.TrimPrefix(value, "traddr=")
+			case strings.HasPrefix(value, "trsvcid="):
+				port = strings.TrimPrefix(value, "trsvcid=")
+			}
+		}
+		device := "/dev/" + filepath.Base(path)
+		if ip == s.Server && port == strconv.Itoa(s.Port) && blockDevice(device) {
+			return device, nil
+		}
+	}
+
+	return "", os.ErrNotExist
+}
+
+func blockDevice(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode()&os.ModeDevice != 0 && info.Mode()&os.ModeCharDevice == 0
+}
+
+func readTrimmed(path string) string {
+	data, _ := os.ReadFile(path)
+	return strings.TrimSpace(string(data))
+}
+
+func connectSharedDevice(ctx context.Context, s sharedSession, initiator, nodeID string, secrets map[string]string) error {
+	switch s.Protocol {
+	case "iscsi":
+		return connectSharedISCSI(ctx, s, initiator, secrets)
+	case "nvmeof":
+		return connectSharedNVMe(ctx, s, initiator, nodeID, secrets)
+	default:
+		return status.Error(codes.InvalidArgument, "Invalid SharedFS block protocol")
+	}
+}
+
+func connectSharedISCSI(ctx context.Context, s sharedSession, initiator string, secrets map[string]string) error {
+	user, password := secrets["username"], secrets["password"]
+	if !sharedAuthValue.MatchString(user) || !sharedAuthValue.MatchString(password) {
+		return status.Error(codes.InvalidArgument, "A valid iSCSI CHAP stage secret is required")
+	}
+	iscsiControl.Lock()
+	defer iscsiControl.Unlock()
+
+	conf, cleanup, err := sharedSecretFile([]byte("node.session.auth.authmethod = CHAP\n" +
+		"node.session.auth.username = " + user + "\nnode.session.auth.password = " + password + "\n"))
+	if err != nil {
+		return status.Error(codes.Internal, "Unable to prepare iSCSI CHAP")
+	}
+	defer cleanup()
+	const iface = "mold-sharedfs"
+	_ = exec.CommandContext(ctx, "iscsid").Run()
+	if exec.CommandContext(ctx, "iscsiadm", "-m", "iface", "-I", iface).Run() != nil {
+		if exec.CommandContext(ctx, "iscsiadm", "-m", "iface", "-I", iface, "--op", "new").Run() != nil {
+			return status.Error(codes.Unavailable, "Unable to create the SharedFS iSCSI initiator interface")
+		}
+	}
+	if exec.CommandContext(ctx, "iscsiadm", "-m", "iface", "-I", iface, "--op", "update",
+		"-n", "iface.initiatorname", "-v", initiator).Run() != nil {
+		return status.Error(codes.Unavailable, "Unable to set the SharedFS iSCSI initiator identity")
+	}
+	args := []string{"-m", "node", "-I", iface, "-T", s.Target, "-p", s.portal()}
+	if exec.CommandContext(ctx, "iscsiadm", args...).Run() != nil {
+		create := append(append([]string{}, args...), "--op", "new", "-c", conf)
+		if exec.CommandContext(ctx, "iscsiadm", create...).Run() != nil {
+			return status.Error(codes.Unavailable, "Unable to create the SharedFS iSCSI node record")
+		}
+	}
+	if exec.CommandContext(ctx, "iscsiadm", append(args, "--login")...).Run() != nil {
+		return status.Error(codes.Unavailable, "SharedFS iSCSI login failed")
+	}
+
+	return nil
+}
+
+func connectSharedNVMe(ctx context.Context, s sharedSession, initiator, nodeID string, secrets map[string]string) error {
+	key := secrets["dhchap-key"]
+	if !sharedAuthValue.MatchString(key) {
+		return status.Error(codes.InvalidArgument, "A valid NVMe-oF authentication secret is required")
+	}
+	// nvme-cli and libnvme read authentication from the runtime JSON file.
+	// Authentication values never become process arguments.
+	type port struct {
+		Transport string `json:"trtype"`
+		Address   string `json:"traddr"`
+		Service   string `json:"trsvcid"`
+	}
+	type subsystem struct {
+		NQN   string `json:"nqn"`
+		Ports []port `json:"ports"`
+	}
+	type host struct {
+		NQN        string      `json:"hostnqn"`
+		ID         string      `json:"hostid"`
+		Key        string      `json:"dhchap_key"`
+		Subsystems []subsystem `json:"subsystems"`
+	}
+	data, err := json.Marshal([]host{{NQN: initiator, ID: nodeID, Key: key, Subsystems: []subsystem{{
+		NQN: s.Target, Ports: []port{{Transport: "tcp", Address: s.Server, Service: strconv.Itoa(s.Port)}},
+	}}}})
+	if err != nil {
+		return status.Error(codes.Internal, "Unable to prepare NVMe-oF authentication")
+	}
+	conf, cleanup, err := sharedSecretFile(data)
+	if err != nil {
+		return status.Error(codes.Internal, "Unable to prepare NVMe-oF authentication")
+	}
+	defer cleanup()
+	if exec.CommandContext(ctx, "nvme", "connect-all", "--config", conf).Run() != nil {
+		return status.Error(codes.Unavailable, "SharedFS NVMe/TCP connection failed")
+	}
+
+	return nil
+}
+
+func detachSharedDevice(ctx context.Context, s sharedSession) error {
+	if err := verifySharedDeviceSession(s); err != nil {
+		return err
+	}
+	if s.Protocol == "iscsi" {
+		iscsiControl.Lock()
+		defer iscsiControl.Unlock()
+		args := []string{"-m", "node", "-I", "mold-sharedfs", "-T", s.Target, "-p", s.portal()}
+		logoutErr := exec.CommandContext(ctx, "iscsiadm", append(append([]string{}, args...), "--logout")...).Run()
+		var exitErr *exec.ExitError
+		if logoutErr != nil && (!errors.As(logoutErr, &exitErr) || exitErr.ExitCode() != 21) {
+			return logoutErr
+		}
+		deleteErr := exec.CommandContext(ctx, "iscsiadm", append(args, "--op", "delete")...).Run()
+		if deleteErr != nil && (!errors.As(deleteErr, &exitErr) || exitErr.ExitCode() != 21) {
+			return deleteErr
+		}
+
+		return nil
+	}
+	if _, err := findSharedDevice(s); os.IsNotExist(err) {
+		return nil
+	}
+
+	return exec.CommandContext(ctx, "nvme", "disconnect", "-n", s.Target).Run()
+}

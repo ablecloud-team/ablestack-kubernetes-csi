@@ -27,11 +27,12 @@ import (
 
 // Config holds CloudStack connection configuration.
 type Config struct {
-	APIURL    string
-	APIKey    string
-	SecretKey string
-	VerifySSL bool
-	ProjectID string
+	APIURL      string
+	APIKey      string
+	SecretKey   string
+	VerifySSL   bool
+	ProjectID   string
+	ClusterUUID string
 }
 
 // csConfig wraps the config for the CloudStack cloud provider.

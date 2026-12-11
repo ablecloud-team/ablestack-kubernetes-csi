@@ -74,6 +74,10 @@ func NewNodeServer(connector cloud.Interface, mounter mount.Interface, options *
 }
 
 func (ns *nodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRequest) (*csi.NodeStageVolumeResponse, error) {
+	if isSharedVolume(req.GetVolumeId()) {
+		return ns.stageSharedVolume(ctx, req)
+	}
+
 	logger := klog.FromContext(ctx)
 	logger.V(6).Info("NodeStageVolume: called", "args", *req)
 
@@ -240,6 +244,10 @@ func hasMountOption(options []string, opt string) bool {
 }
 
 func (ns *nodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstageVolumeRequest) (*csi.NodeUnstageVolumeResponse, error) {
+	if isSharedVolume(req.GetVolumeId()) {
+		return ns.unstageSharedVolume(ctx, req)
+	}
+
 	logger := klog.FromContext(ctx)
 	logger.V(6).Info("NodeUnstageVolume: called", "args", *req)
 
@@ -327,6 +335,10 @@ func (ns *nodeServer) isMounted(ctx context.Context, target string) (bool, error
 }
 
 func (ns *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolumeRequest) (*csi.NodePublishVolumeResponse, error) { //nolint:gocyclo,gocognit
+	if isSharedVolume(req.GetVolumeId()) {
+		return ns.publishSharedNode(ctx, req)
+	}
+
 	logger := klog.FromContext(ctx)
 	logger.V(6).Info("NodePublishVolume: called", "args", *req)
 
@@ -538,6 +550,10 @@ func (ns *nodeServer) NodeGetInfo(ctx context.Context, req *csi.NodeGetInfoReque
 }
 
 func (ns *nodeServer) NodeExpandVolume(ctx context.Context, req *csi.NodeExpandVolumeRequest) (*csi.NodeExpandVolumeResponse, error) {
+	if isSharedVolume(req.GetVolumeId()) {
+		return nil, status.Error(codes.Unimplemented, "SharedFS expansion requires protocol-aware resizing")
+	}
+
 	logger := klog.FromContext(ctx)
 	logger.V(6).Info("NodeExpandVolume: called", "args", *req)
 

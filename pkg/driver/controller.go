@@ -71,7 +71,7 @@ func NewControllerServer(connector cloud.Interface) csi.ControllerServer {
 //nolint:gocognit
 func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
 	logger := klog.FromContext(ctx)
-	logger.V(6).Info("CreateVolume: called", "args", *req)
+	logger.V(6).Info("CreateVolume: called", "args", protosanitizer.StripSecrets(*req))
 
 	// Check arguments.
 
@@ -79,6 +79,12 @@ func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 		return nil, status.Error(codes.InvalidArgument, "Volume name missing in request")
 	}
 	name := req.GetName()
+	if backend := req.GetParameters()[sharedBackendKey]; backend != "" {
+		if backend != "sharedfs" {
+			return nil, status.Error(codes.InvalidArgument, "Unrecognized storage backend")
+		}
+		return cs.createSharedVolume(ctx, req)
+	}
 
 	volCaps := req.GetVolumeCapabilities()
 	if len(volCaps) == 0 {
@@ -294,6 +300,13 @@ func determineSize(req *csi.CreateVolumeRequest) (int64, error) {
 }
 
 func (cs *controllerServer) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest) (*csi.DeleteVolumeResponse, error) {
+	if isSharedVolume(req.GetVolumeId()) {
+		if err := cs.releaseSharedVolume(ctx, req.GetVolumeId(), "", true); err != nil {
+			return nil, err
+		}
+		return &csi.DeleteVolumeResponse{}, nil
+	}
+
 	logger := klog.FromContext(ctx)
 	logger.V(4).Info("DeleteVolume: called", "args", *req)
 
@@ -331,6 +344,10 @@ func (cs *controllerServer) DeleteVolume(ctx context.Context, req *csi.DeleteVol
 }
 
 func (cs *controllerServer) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequest) (*csi.CreateSnapshotResponse, error) {
+	if isSharedVolume(req.GetSourceVolumeId()) {
+		return nil, status.Error(codes.Unimplemented, "SharedFS snapshots require a protocol-aware snapshot")
+	}
+
 	klog.V(4).Infof("CreateSnapshot")
 
 	if req.GetName() == "" {
@@ -467,6 +484,10 @@ func (cs *controllerServer) DeleteSnapshot(ctx context.Context, req *csi.DeleteS
 }
 
 func (cs *controllerServer) ControllerPublishVolume(ctx context.Context, req *csi.ControllerPublishVolumeRequest) (*csi.ControllerPublishVolumeResponse, error) {
+	if isSharedVolume(req.GetVolumeId()) {
+		return cs.publishSharedVolume(ctx, req)
+	}
+
 	logger := klog.FromContext(ctx)
 	logger.V(6).Info("ControllerPublishVolume: called", "args", *req)
 
@@ -561,6 +582,13 @@ func (cs *controllerServer) ControllerPublishVolume(ctx context.Context, req *cs
 }
 
 func (cs *controllerServer) ControllerUnpublishVolume(ctx context.Context, req *csi.ControllerUnpublishVolumeRequest) (*csi.ControllerUnpublishVolumeResponse, error) {
+	if isSharedVolume(req.GetVolumeId()) {
+		if err := cs.releaseSharedVolume(ctx, req.GetVolumeId(), req.GetNodeId(), false); err != nil {
+			return nil, err
+		}
+		return &csi.ControllerUnpublishVolumeResponse{}, nil
+	}
+
 	logger := klog.FromContext(ctx)
 	logger.V(6).Info("ControllerUnpublishVolume: called", "args", *req)
 
@@ -618,6 +646,18 @@ func (cs *controllerServer) ControllerUnpublishVolume(ctx context.Context, req *
 }
 
 func (cs *controllerServer) ValidateVolumeCapabilities(ctx context.Context, req *csi.ValidateVolumeCapabilitiesRequest) (*csi.ValidateVolumeCapabilitiesResponse, error) {
+	if isSharedVolume(req.GetVolumeId()) {
+		if _, err := sharedID(req.GetVolumeId()); err != nil {
+			return nil, err
+		}
+		if !sharedCapabilities(req.GetVolumeContext()[sharedProtocolKey], req.GetVolumeCapabilities()) {
+			return &csi.ValidateVolumeCapabilitiesResponse{Message: "Incompatible SharedFS capability"}, nil
+		}
+		return &csi.ValidateVolumeCapabilitiesResponse{Confirmed: &csi.ValidateVolumeCapabilitiesResponse_Confirmed{
+			VolumeContext: req.GetVolumeContext(), VolumeCapabilities: req.GetVolumeCapabilities(), Parameters: req.GetParameters(),
+		}}, nil
+	}
+
 	logger := klog.FromContext(ctx)
 	logger.V(6).Info("ValidateVolumeCapabilities: called", "args", *req)
 
@@ -662,6 +702,10 @@ func isValidVolumeCapabilities(volCaps []*csi.VolumeCapability) bool {
 }
 
 func (cs *controllerServer) ControllerExpandVolume(ctx context.Context, req *csi.ControllerExpandVolumeRequest) (*csi.ControllerExpandVolumeResponse, error) {
+	if isSharedVolume(req.GetVolumeId()) {
+		return nil, status.Error(codes.Unimplemented, "SharedFS expansion requires a protocol-aware resize")
+	}
+
 	logger := klog.FromContext(ctx)
 	logger.V(6).Info("ControllerExpandVolume: called", "args", protosanitizer.StripSecrets(*req))
 
