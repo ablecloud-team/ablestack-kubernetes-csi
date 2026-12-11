@@ -23,8 +23,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/binary"
-	"hash/crc32"
 
 	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/cloud"
 	"google.golang.org/grpc/codes"
@@ -59,7 +57,7 @@ func sharedCredentials(ctx context.Context, handle string, create bool) (map[str
 	if err != nil {
 		return nil, err
 	}
-	if ref.Protocol == cloud.SharedFSNFS || ref.Mode == cloud.SharedFSExisting {
+	if ref.Protocol == cloud.SharedFSNFS || ref.Protocol == cloud.SharedFSNVMeOF || ref.Mode == cloud.SharedFSExisting {
 		return map[string]string{}, nil
 	}
 	client, err := authClient()
@@ -70,7 +68,7 @@ func sharedCredentials(ctx context.Context, handle string, create bool) (map[str
 	name := "pvc-" + ref.PVCID
 	secret, err := secrets.Get(ctx, name, metav1.GetOptions{})
 	if create && apierrors.IsNotFound(err) {
-		values, generateErr := newSharedCredentials(ref.Protocol)
+		values, generateErr := newSharedCredentials()
 		if generateErr != nil {
 			return nil, status.Error(codes.Internal, "Unable to generate SharedFS credentials")
 		}
@@ -101,16 +99,7 @@ func sharedCredentials(ctx context.Context, handle string, create bool) (map[str
 	return values, nil
 }
 
-func newSharedCredentials(protocol string) (map[string]string, error) {
-	if protocol == cloud.SharedFSNVMeOF {
-		value := make([]byte, 36)
-		if _, err := rand.Read(value[:32]); err != nil {
-			return nil, err
-		}
-		binary.LittleEndian.PutUint32(value[32:], crc32.ChecksumIEEE(value[:32]))
-
-		return map[string]string{"dhchap-key": "DHHC-1:00:" + base64.StdEncoding.EncodeToString(value) + ":"}, nil
-	}
+func newSharedCredentials() (map[string]string, error) {
 	value := make([]byte, 12)
 	if _, err := rand.Read(value); err != nil {
 		return nil, err

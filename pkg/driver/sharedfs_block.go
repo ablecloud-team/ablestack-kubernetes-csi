@@ -21,7 +21,6 @@ package driver
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net"
 	"os"
@@ -247,7 +246,7 @@ func connectSharedDevice(ctx context.Context, s sharedSession, initiator, nodeID
 	case cloud.SharedFSISCSI:
 		return connectSharedISCSI(ctx, s, initiator, secrets)
 	case cloud.SharedFSNVMeOF:
-		return connectSharedNVMe(ctx, s, initiator, nodeID, secrets)
+		return connectSharedNVMe(ctx, s, initiator, nodeID)
 	default:
 		return status.Error(codes.InvalidArgument, "Invalid SharedFS block protocol")
 	}
@@ -329,40 +328,12 @@ func atomicSharedFile(path string, content []byte) error {
 	return os.Rename(file.Name(), path)
 }
 
-func connectSharedNVMe(ctx context.Context, s sharedSession, initiator, nodeID string, secrets map[string]string) error {
-	key := secrets["dhchap-key"]
-	if !sharedAuthValue.MatchString(key) {
-		return status.Error(codes.InvalidArgument, "A valid NVMe-oF authentication secret is required")
-	}
-	// nvme-cli and libnvme read authentication from the runtime JSON file.
-	// Authentication values never become process arguments.
-	type port struct {
-		Transport string `json:"trtype"`
-		Address   string `json:"traddr"`
-		Service   string `json:"trsvcid"`
-	}
-	type subsystem struct {
-		NQN   string `json:"nqn"`
-		Ports []port `json:"ports"`
-	}
-	type host struct {
-		NQN        string      `json:"hostnqn"`
-		ID         string      `json:"hostid"`
-		Key        string      `json:"dhchap_key"`
-		Subsystems []subsystem `json:"subsystems"`
-	}
-	data, err := json.Marshal([]host{{NQN: initiator, ID: nodeID, Key: key, Subsystems: []subsystem{{
-		NQN: s.Target, Ports: []port{{Transport: "tcp", Address: s.Server, Service: strconv.Itoa(s.Port)}},
-	}}}})
-	if err != nil {
-		return status.Error(codes.Internal, "Unable to prepare NVMe-oF authentication")
-	}
-	conf, cleanup, err := sharedSecretFile(data)
-	if err != nil {
-		return status.Error(codes.Internal, "Unable to prepare NVMe-oF authentication")
-	}
-	defer cleanup()
-	if exec.CommandContext(ctx, "nvme", "connect-all", "--config", conf).Run() != nil {
+func connectSharedNVMe(ctx context.Context, s sharedSession, initiator, nodeID string) error {
+	// The controller authorizes a CKS Host NQN at the target. These flags do
+	// not depend on kernel DH-HMAC-CHAP support or a per-PV Secret.
+	// #nosec G204 -- Stage already validated the address, port and NQNs.
+	if exec.CommandContext(ctx, "nvme", "connect", "--transport=tcp", "--traddr="+s.Server,
+		"--trsvcid="+strconv.Itoa(s.Port), "--nqn="+s.Target, "--hostnqn="+initiator, "--hostid="+nodeID).Run() != nil {
 		return status.Error(codes.Unavailable, "SharedFS NVMe/TCP connection failed")
 	}
 

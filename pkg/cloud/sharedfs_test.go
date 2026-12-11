@@ -160,3 +160,51 @@ func TestSharedFSReuseCreatesOnlyOneNewDataVolume(t *testing.T) {
 		t.Fatalf("created %d volumes for one claim", created)
 	}
 }
+
+func TestSharedFSNVMeCreatesHostACLWithoutCHAP(t *testing.T) {
+	const host = "nqn.2014-08.org.nvmexpress:uuid:11111111-1111-4111-8111-111111111111"
+	created := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		api := r.FormValue("command")
+		result := map[string]interface{}{}
+		switch api {
+		case "listStorageNvmeOfHostAcls":
+			if created {
+				result["count"] = 1
+				result["storagenvmeofhostacl"] = []map[string]string{{"hostnqn": host}}
+			}
+		case "preflightStorageServiceConfiguration":
+			result["configurationpreflight"] = map[string]interface{}{"status": "READY", "revision": 1}
+		case "createStorageNvmeOfHostAcl":
+			if r.FormValue("subsystemid") != "subsystem" || r.FormValue("hostnqn") != host {
+				t.Error("the ACL must target the requested Host NQN and subsystem")
+			}
+			if r.FormValue("dhchapenabled") != "false" || r.FormValue("dhchapkey") != "" ||
+				r.FormValue("dhchapctrlkey") != "" {
+				t.Error("NVMe-oF Host NQN publication must work without DH-HMAC-CHAP")
+			}
+			created = true
+		default:
+			t.Errorf("NVMe-oF publication called unexpected Mold API %s", api)
+			w.WriteHeader(http.StatusBadRequest)
+
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{strings.ToLower(api) + "response": result})
+	}))
+	defer server.Close()
+
+	c, ok := New(&Config{APIURL: server.URL, APIKey: "fixture", SecretKey: "fixture", VerifySSL: true}).(*client)
+	if !ok {
+		t.Fatal("expected the Mold connector")
+	}
+	svc := &sharedService{protocol: SharedFSNVMeOF, instance: sharedReply{"id": json.RawMessage(`"instance"`)}}
+	for range 2 {
+		if err := c.grantSharedAccess(context.Background(), svc, "subsystem", host, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !created {
+		t.Fatal("NVMe-oF Host NQN access was not created")
+	}
+}

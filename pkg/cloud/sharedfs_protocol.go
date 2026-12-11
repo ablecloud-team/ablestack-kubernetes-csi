@@ -224,10 +224,7 @@ func (c *client) grantSharedAccess(ctx context.Context, svc *sharedService, id, 
 		}
 		params["permission"], params["chapenabled"], params["chapusername"], params["chapsecret"] = sharedReadWrite, true, secrets["username"], secrets["password"]
 	case SharedFSNVMeOF:
-		if secrets["dhchap-key"] == "" {
-			return errors.New("missing SharedFS NVMe-oF credentials")
-		}
-		params["dhchapenabled"], params["dhchapkey"] = true, secrets["dhchap-key"]
+		params["dhchapenabled"] = false
 	}
 	// Use the current revision in the request key so re-attachment after ACL removal
 	// does not replay a previously completed create-ACL operation.

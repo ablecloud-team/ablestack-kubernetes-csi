@@ -63,8 +63,6 @@ parameters:
   csi.cloudstack.apache.org/network-id: "REPLACE-WITH-CKS-NETWORK-UUID"
   csi.cloudstack.apache.org/service-offering-id: "REPLACE-WITH-SHAREDFS-COMPUTE-OFFERING-UUID"
   csi.cloudstack.apache.org/disk-offering-id: "REPLACE-WITH-DATA-DISK-OFFERING-UUID"
-  csi.storage.k8s.io/node-stage-secret-name: "${pv.name}"
-  csi.storage.k8s.io/node-stage-secret-namespace: "mold-csi-auth"
 ---
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
