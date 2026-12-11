@@ -16,7 +16,14 @@ https://www.apache.org/licenses/LICENSE-2.0
 
 ## SharedFS
 
-Mold가 관리하는 NFSv4 export를 NFS CSI로 마운트하는 RWX 경로를 검증한다. 워커 네트워크, POSIX 권한, ACL, export 소유권, 용량과 Retain/Delete 계약을 Mold와 함께 정의한다. 서로 다른 워커에서 쓰기 데이터와 재연결 결과를 확인한다.
+Mold SharedFS의 기존 export는 `nfs.csi.k8s.io`가 제공하는 정적 RWX PV로 연결할 수 있다. [정적 PV와 PVC 예제](../../examples/k8s/sharedfs-rwx.yaml)
+
+1. SharedFS의 NFS 서비스를 `V4_ONLY`로 구성하고, export ACL에 PV가 배치될 워커의 실제 클라이언트 IP를 등록한다.
+2. 예제의 서버 주소, NFSv4 pseudo path, export UUID, 워커 이름과 PVC 네임스페이스를 실제 값으로 바꾼다. 각 export에 고유한 `volumeHandle`을 쓴다.
+3. export의 소유자와 모드를 Mold에서 설정하고 애플리케이션에 해당 `runAsUser`와 `runAsGroup`을 적용한다. root squash 상태에서 CSI가 마운트 시점에 권한을 바꾸지 않도록 `mountPermissions: "0"`을 유지한다.
+4. 기존 export를 정적 PV에 연결할 때는 `Retain`을 적용한다. PVC와 PV를 제거한 뒤에도 Mold의 export와 데이터가 남으므로 같은 export를 새 PV로 연결할 수 있다.
+
+192 폐쇄망에서 Kubernetes NFS CSI v4.13.6을 사용해 두 워커의 NFSv4.1 읽기·쓰기, root squash, 워커 IP ACL과 재연결을 검증했다. [공식 NFS CSI 릴리즈](https://github.com/kubernetes-csi/csi-driver-nfs/releases/tag/v4.13.6) · [검증 이슈 #2203](https://github.com/ablecloud-team/ablestack-cloud/issues/2203)
 
 ## ISO에 전달할 산출물
 
