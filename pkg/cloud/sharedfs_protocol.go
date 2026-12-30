@@ -103,7 +103,11 @@ func (c *client) sharedResource(ctx context.Context, svc *sharedService) (shared
 		return nil, err
 	}
 	if svc.protocol == SharedFSNFS || svc.protocol == SharedFSSMB {
-		return oneShared(values, "name", svc.shareName())
+		share, err := oneShared(values, "name", svc.shareName())
+		if err == nil && (svc.dataID == "" || (share.text("volumeid") != svc.dataID && share.text("volumeuuid") != svc.dataID)) {
+			return nil, errors.New("SharedFS share name conflicts with a different or unverified DATA volume; check ownership in Mold")
+		}
+		return share, err
 	}
 
 	return oneShared(values, "targetname", svc.targetName())

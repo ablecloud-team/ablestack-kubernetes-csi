@@ -263,6 +263,9 @@ func (c *client) configureOnce(ctx context.Context, instance, key, api string, a
 	args["expectedrevision"] = observation.Revision
 	args["requestid"] = requestUUID(instance + ":" + api + ":" + key + ":" + strconv.FormatInt(observation.Revision, 10))
 	if observation.Impact.AckRequired {
+		if api == "enableStorageServiceProtocol" && args["protocol"] == "SMB" {
+			return fmt.Errorf("SMB listener change requires administrator review in Mold for instance %s before retry", instance)
+		}
 		if observation.Fingerprint == "" {
 			return fmt.Errorf("the Mold %s returned no impact fingerprint", api)
 		}
@@ -501,12 +504,18 @@ func (c *client) ensureSharedProtocol(ctx context.Context, svc *sharedService) e
 	if err != nil {
 		return err
 	}
+	enabled := false
 	for _, listen := range list {
-		if listen.text("protocol") == protocol && listen.text("enabled") == "true" {
-			if svc.protocol != SharedFSSMB || listen.text("listenip") == svc.ip {
-				return nil
-			}
+		if listen.text("protocol") != protocol || listen.text("enabled") != "true" {
+			continue
 		}
+		enabled = true
+		if svc.protocol != SharedFSSMB || smbServes(listen, svc.ip) {
+			return nil
+		}
+	}
+	if enabled {
+		return fmt.Errorf("SharedFS %s: verify SMB listener and service IP on port 445 in Mold before retry; existing listeners unchanged", svc.fs.text("id"))
 	}
 	if svc.protocol == SharedFSNVMeOF {
 		api := "prepareStorageServiceNvmeOfVm"
@@ -545,4 +554,26 @@ func (c *client) sharedClients(ctx context.Context, svc *sharedService) (string,
 	sort.Strings(ips)
 
 	return strings.Join(ips, ","), nil
+}
+
+// A wildcard configuration alone does not prove that the requested NIC is served.
+func smbServes(listener sharedReply, ip string) bool {
+	if ip == "" || listener.text("port") != "445" || listener.text("identitystatus") != "CONSISTENT" {
+		return false
+	}
+	switch listener.text("runtimestate") {
+	case "READY":
+	case "COVERED":
+		if listener.text("coveredbyid") == "" {
+			return false
+		}
+	default:
+		return false
+	}
+	for _, ep := range listener.rows("effectiveendpoints") {
+		if ep.text("ipaddress") == ip && ep.text("port") == "445" {
+			return true
+		}
+	}
+	return false
 }
