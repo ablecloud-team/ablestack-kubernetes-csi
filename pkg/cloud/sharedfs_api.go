@@ -26,10 +26,12 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ablecloud-team/ablestack-mold-go/v2/cloudstack"
 )
@@ -165,6 +167,59 @@ func (c *client) sharedJob(ctx context.Context, api string, args sharedArgs) err
 }
 
 func (c *client) sharedConfigure(ctx context.Context, instance, key, api string, args, intent sharedArgs) error {
+	for attempt := 0; ; attempt++ {
+		err := c.configureOnce(ctx, instance, key, api, args, intent)
+		if !errors.Is(err, errSharedWriter) || attempt >= 5 {
+			return err
+		}
+		if err := waitSharedWriter(ctx, attempt); err != nil {
+			return err
+		}
+	}
+}
+
+var errSharedWriter = errors.New("Mold SharedFS configuration writer active")
+
+func waitSharedWriter(ctx context.Context, attempt int) error {
+	base := time.Second << min(attempt, 3)
+	// Non-security jitter to avoid synchronized observation by multiple controllers.
+	delay := time.NewTimer(base + time.Duration(rand.Int64N(int64(base/2)))) // #nosec G404
+	defer delay.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-delay.C:
+		return nil
+	}
+}
+
+// Query only the operation bound to this mutation. Never resubmit an ambiguous write here.
+func (c *client) observeSharedWrite(ctx context.Context, instance, request string, cause error) error {
+	for attempt := 0; attempt <= 5; attempt++ {
+		rows, err := c.sharedList(ctx, "listStorageServiceConfigurationOperations", sharedArgs{"instanceid": instance, "requestid": request})
+		if err != nil || len(rows) != 1 || rows[0].text("instanceid") != instance || rows[0].text("requestid") != request {
+			return cause
+		}
+		switch rows[0].text("state") {
+		case "COMMITTED":
+			return nil
+		case "RECOVERY_REQUIRED":
+			return fmt.Errorf("Mold SharedFS request %s requires recovery in the operation history before retry", request)
+		case "PENDING", "RUNNING":
+			if attempt == 5 {
+				return fmt.Errorf("Mold SharedFS request %s still running; check operation history", request)
+			}
+			if err := waitSharedWriter(ctx, attempt); err != nil {
+				return err
+			}
+		default:
+			return cause
+		}
+	}
+	return cause
+}
+
+func (c *client) configureOnce(ctx context.Context, instance, key, api string, args, intent sharedArgs) error {
 	preflight, err := json.Marshal(intent)
 	if err != nil {
 		return fmt.Errorf("encode the Mold %s intent: %w", api, err)
@@ -188,10 +243,18 @@ func (c *client) sharedConfigure(ctx context.Context, instance, key, api string,
 	if err := json.Unmarshal(report["configurationpreflight"], &observation); err != nil {
 		return fmt.Errorf("the Mold %s returned no configuration observation", api)
 	}
+	busy := false
 	for _, check := range observation.Checks {
 		if check.Blocking {
+			if check.Code == "CONFIGURATION_WRITER_ACTIVE" || check.Code == "RUNTIME_WRITER_ACTIVE" {
+				busy = true
+				continue
+			}
 			return fmt.Errorf("the Mold %s preflight is blocked: %s", api, check.Code)
 		}
+	}
+	if busy {
+		return errSharedWriter
 	}
 	if observation.Status != "READY" {
 		return fmt.Errorf("the Mold %s configuration is not ready", api)
@@ -206,7 +269,10 @@ func (c *client) sharedConfigure(ctx context.Context, instance, key, api string,
 		args["impactack"] = observation.Fingerprint
 	}
 
-	return c.sharedJob(ctx, api, args)
+	if err := c.sharedJob(ctx, api, args); err != nil {
+		return c.observeSharedWrite(ctx, instance, args["requestid"].(string), err)
+	}
+	return nil
 }
 
 func (c *client) clusterForSharedFS(ctx context.Context, networkID string) (sharedReply, error) {

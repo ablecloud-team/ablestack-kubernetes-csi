@@ -24,6 +24,8 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/cloud"
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -178,6 +180,13 @@ func (cs *controllerServer) createSharedVolume(ctx context.Context, req *csi.Cre
 			return nil, status.Error(codes.InvalidArgument, "No valid SharedFS topology in the request")
 		}
 	}
+	if id := params[sharedExistingKey]; id != "" {
+		release, lockErr := cs.sharedWriters.acquire(ctx, id)
+		if lockErr != nil {
+			return nil, lockErr
+		}
+		defer release()
+	}
 	vol, err := backend.CreateSharedFS(ctx, cloud.SharedFSRequest{
 		Name: pvcID, Protocol: protocol, NetworkID: params[sharedNetworkKey], ServiceOfferingID: params[sharedOfferingKey],
 		DiskOfferingID: params[DiskOfferingKey], StorageID: params[sharedStorageKey], ProjectID: params[sharedProjectKey],
@@ -222,10 +231,11 @@ func (cs *controllerServer) publishSharedVolume(ctx context.Context, req *csi.Co
 	if !ok {
 		return nil, status.Error(codes.FailedPrecondition, "Mold SharedFS is unavailable")
 	}
-	if !cs.volumeLocks.TryAcquire(ref.ID) {
-		return nil, status.Error(codes.Aborted, "SharedFS publication is in progress")
+	release, lockErr := cs.sharedWriters.acquire(ctx, ref.ID)
+	if lockErr != nil {
+		return nil, lockErr
 	}
-	defer cs.volumeLocks.Release(ref.ID)
+	defer release()
 
 	credentials := req.GetSecrets()
 	if ref.Mode != cloud.SharedFSExisting {
@@ -257,10 +267,11 @@ func (cs *controllerServer) releaseSharedVolume(ctx context.Context, handle, nod
 	if ref.Mode == cloud.SharedFSExisting {
 		return nil
 	}
-	if !cs.volumeLocks.TryAcquire(ref.ID) {
-		return status.Error(codes.Aborted, "SharedFS operation is in progress")
+	release, lockErr := cs.sharedWriters.acquire(ctx, ref.ID)
+	if lockErr != nil {
+		return lockErr
 	}
-	defer cs.volumeLocks.Release(ref.ID)
+	defer release()
 	if remove {
 		err = backend.DeleteSharedFS(ctx, ref)
 		if err == nil || errors.Is(err, cloud.ErrNotFound) {
@@ -277,4 +288,56 @@ func (cs *controllerServer) releaseSharedVolume(ctx context.Context, handle, nod
 	}
 
 	return nil
+}
+
+// sharedWriterQueue serializes mutations of one SharedFS, including different PVCs.
+// A reference covers both waiting and running RPCs. Mold arbitrates across replicas.
+type sharedWriterQueue struct {
+	mu      sync.Mutex
+	entries map[string]*sharedWriter
+}
+type sharedWriter struct {
+	token chan struct{}
+	refs  int
+}
+
+func (q *sharedWriterQueue) acquire(ctx context.Context, id string) (func(), error) {
+	id = strings.ToLower(id)
+	q.mu.Lock()
+	if q.entries == nil {
+		q.entries = make(map[string]*sharedWriter)
+	}
+	w := q.entries[id]
+	if w == nil {
+		w = &sharedWriter{token: make(chan struct{}, 1)}
+		q.entries[id] = w
+	}
+	if w.refs >= 64 {
+		q.mu.Unlock()
+		return nil, status.Error(codes.ResourceExhausted, "SharedFS writer queue is full")
+	}
+	w.refs++
+	q.mu.Unlock()
+	drop := func() {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		w.refs--
+		if w.refs == 0 {
+			delete(q.entries, id)
+		}
+	}
+	wait, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	select {
+	case w.token <- struct{}{}:
+		release := func() { <-w.token; drop() }
+		if wait.Err() != nil {
+			release()
+			return nil, status.FromContextError(wait.Err()).Err()
+		}
+		return release, nil
+	case <-wait.Done():
+		drop()
+		return nil, status.FromContextError(wait.Err()).Err()
+	}
 }
