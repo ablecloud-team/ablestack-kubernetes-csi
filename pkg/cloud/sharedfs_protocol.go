@@ -213,7 +213,20 @@ func (c *client) grantSharedAccess(ctx context.Context, svc *sharedService, id, 
 		}
 	}
 	if svc.protocol != SharedFSNFS && len(rows) != 0 {
-		return fmt.Errorf("%w: SharedFS block target has a different initiator", ErrAlreadyExists)
+		for _, rule := range rows {
+			prior := rule.text(api.principalField)
+			if prior == "" {
+				prior = rule.text("principal")
+			}
+			prefix := "iqn.2026-01.com.ablecloud:cks."
+			if svc.protocol == SharedFSNVMeOF {
+				prefix = "nqn.2014-08.org.nvmexpress:uuid:"
+			}
+			if !strings.HasPrefix(prior, prefix) {
+				return fmt.Errorf("%w: SharedFS target %s has a foreign initiator; check ownership in Mold", ErrAlreadyExists, id)
+			}
+		}
+		return fmt.Errorf("SharedFS target %s awaiting previous initiator release for %s; check the previous VolumeAttachment and session in Mold", id, p)
 	}
 	params := sharedArgs{api.aclRef: id, api.principalField: p}
 	intent := sharedArgs{"api": api.createACL}
@@ -312,7 +325,22 @@ func (c *client) UnpublishSharedFS(ctx context.Context, ref SharedFSReference, n
 			intent["nfsclientpolicy"] = sharedArgs{}
 		}
 
-		return c.sharedConfigure(ctx, svc.instance.text("id"), item.text("id"), api.removeACL, sharedArgs{"id": item.text("id")}, intent)
+		if item.text("id") == "" {
+			return errors.New("SharedFS ACL identity unavailable")
+		}
+		if err := c.sharedConfigure(ctx, svc.instance.text("id"), item.text("id"), api.removeACL, sharedArgs{"id": item.text("id")}, intent); err != nil {
+			return err
+		}
+		after, err := c.sharedAccessList(ctx, svc.protocol, resource.text("id"))
+		if err != nil {
+			return err
+		}
+		for _, remaining := range after {
+			if remaining.text("id") == item.text("id") || remaining.text("principal") == p || remaining.text(api.principalField) == p {
+				return fmt.Errorf("SharedFS access for node %s is still present on %s; waiting for verified removal", nodeID, resource.text("id"))
+			}
+		}
+		return nil
 	}
 
 	return nil

@@ -340,6 +340,57 @@ func connectSharedNVMe(ctx context.Context, s sharedSession, initiator, nodeID s
 	return nil
 }
 
+// Never log out an entire target when another LUN, namespace or mount still uses it.
+func ensureSharedDetachSafe(s sharedSession) error {
+	device, err := findSharedDevice(s)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if s.Protocol == cloud.SharedFSISCSI {
+		paths, err := filepath.Glob("/dev/disk/by-path/ip-" + s.portal() + "-iscsi-" + s.Target + "-lun-*")
+		if err != nil || len(paths) > 1 || (len(paths) > 0 && device == "") {
+			return errors.New("iSCSI session is shared or ambiguous")
+		}
+	} else {
+		paths, err := filepath.Glob("/sys/class/block/nvme*n*")
+		if err != nil {
+			return err
+		}
+		for _, path := range paths {
+			if !nvmeNamespaceName.MatchString(filepath.Base(path)) {
+				continue
+			}
+			parent, err := filepath.EvalSymlinks(path)
+			if err != nil {
+				return err
+			}
+			if readTrimmed(filepath.Join(filepath.Dir(parent), "subsysnqn")) == s.Target && "/dev/"+filepath.Base(path) != device {
+				return errors.New("NVMe subsystem has additional namespaces")
+			}
+		}
+	}
+	if device == "" {
+		return nil
+	}
+	base := filepath.Join("/sys/class/block", filepath.Base(device))
+	holders, err := os.ReadDir(filepath.Join(base, "holders"))
+	if err != nil || len(holders) > 0 {
+		return errors.New("SharedFS device holders not cleared")
+	}
+	dev := readTrimmed(filepath.Join(base, "dev"))
+	mounts, err := os.ReadFile("/proc/self/mountinfo")
+	if dev == "" || err != nil {
+		return errors.New("SharedFS device mount state unavailable")
+	}
+	for _, line := range strings.Split(string(mounts), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) > 2 && fields[2] == dev {
+			return errors.New("SharedFS device is mounted")
+		}
+	}
+	return nil
+}
+
 func detachSharedDevice(ctx context.Context, s sharedSession) error {
 	if err := verifySharedDeviceSession(s); err != nil {
 		return err
@@ -347,6 +398,11 @@ func detachSharedDevice(ctx context.Context, s sharedSession) error {
 	if s.Protocol == cloud.SharedFSISCSI {
 		iscsiControl.Lock()
 		defer iscsiControl.Unlock()
+	}
+	if err := ensureSharedDetachSafe(s); err != nil {
+		return err
+	}
+	if s.Protocol == cloud.SharedFSISCSI {
 		args := []string{"-m", "node", "-I", "mold-sharedfs", "-T", s.Target, "-p", s.portal()}
 		logoutErr := exec.CommandContext(ctx, "iscsiadm", append(append([]string{}, args...), "--logout")...).Run() // #nosec G204 -- port, address and target name are validated before invocation.
 		var exitErr *exec.ExitError
@@ -360,9 +416,26 @@ func detachSharedDevice(ctx context.Context, s sharedSession) error {
 
 		return nil
 	}
-	if _, err := findSharedDevice(s); os.IsNotExist(err) {
+	controllers, err := os.ReadDir("/sys/class/nvme")
+	if os.IsNotExist(err) {
 		return nil
 	}
+	if err != nil {
+		return err
+	}
+	for _, entry := range controllers {
+		if !nvmeControllerName.MatchString(entry.Name()) {
+			continue
+		}
+		path := filepath.Join("/sys/class/nvme", entry.Name())
+		if readTrimmed(filepath.Join(path, "subsysnqn")) != s.Target || !matchesNVMeAddress(path, s) {
+			continue
+		}
+		// Disconnect only the observed endpoint, never every controller for this NQN.
+		if err := exec.CommandContext(ctx, "nvme", "disconnect", "-d", "/dev/"+entry.Name()).Run(); err != nil {
+			return err
+		} // #nosec G204 -- validated kernel controller name.
+	}
+	return nil
 
-	return exec.CommandContext(ctx, "nvme", "disconnect", "-n", s.Target).Run() // #nosec G204 -- port, address and target name are validated before invocation.
 }
