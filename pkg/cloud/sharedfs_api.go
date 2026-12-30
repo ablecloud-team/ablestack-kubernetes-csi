@@ -276,6 +276,9 @@ func (c *client) configureOnce(ctx context.Context, instance, key, api string, a
 				busy = true
 				continue
 			}
+			if check.Code == "SMB_CLIENT_ACCESS_LISTENER_FAMILY_UNSUPPORTED" {
+				return fmt.Errorf("Mold SMB requires explicit IPv4 listeners for client ACLs. Review SharedFS %s endpoints before retry (%s)", instance, check.Code)
+			}
 			return fmt.Errorf("the Mold %s preflight is blocked: %s", api, check.Code)
 		}
 	}
