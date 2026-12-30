@@ -274,9 +274,10 @@ func (cs *controllerServer) releaseSharedVolume(ctx context.Context, handle, nod
 	defer release()
 	if remove {
 		err = backend.DeleteSharedFS(ctx, ref)
-		if err == nil || errors.Is(err, cloud.ErrNotFound) {
-			return deleteSharedCredentials(ctx, handle)
+		if err != nil {
+			return sharedStatus(err)
 		}
+		return deleteSharedCredentials(ctx, handle)
 	} else {
 		if _, err := uuid.ParseUUID(node); err != nil {
 			return status.Error(codes.InvalidArgument, "SharedFS requires a Mold node UUID")

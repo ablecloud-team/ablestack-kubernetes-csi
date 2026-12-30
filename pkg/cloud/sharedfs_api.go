@@ -420,7 +420,8 @@ func (c *client) referencedSharedService(ctx context.Context, ref SharedFSRefere
 		if err != nil {
 			return nil, err
 		}
-		if backing.Name != sharedDataName(cluster.text("id"), ref.PVCID) {
+		svc.ownedDataName = sharedDataName(cluster.text("id"), ref.PVCID)
+		if backing.Name != svc.ownedDataName {
 			return nil, errors.New("the SharedFS DATA does not belong to this PVC")
 		}
 	}
@@ -432,11 +433,11 @@ func (c *client) referencedSharedService(ctx context.Context, ref SharedFSRefere
 }
 
 type sharedService struct {
-	dataID, mode string
-	fs, instance sharedReply
-	ip           string
-	protocol     string
-	network      string
+	dataID, mode, ownedDataName string
+	fs, instance                sharedReply
+	ip                          string
+	protocol                    string
+	network                     string
 }
 
 func (c *client) sharedService(ctx context.Context, id string) (*sharedService, error) {

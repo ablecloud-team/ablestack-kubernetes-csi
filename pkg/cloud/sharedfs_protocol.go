@@ -370,10 +370,7 @@ func (c *client) DeleteSharedFS(ctx context.Context, ref SharedFSReference) erro
 	}
 	svc, err := c.referencedSharedService(ctx, ref)
 	if errors.Is(err, ErrNotFound) && ref.Mode == SharedFSReuse {
-		_, dataErr := c.GetVolumeByID(ctx, ref.BackingID)
-		if errors.Is(dataErr, ErrNotFound) {
-			return nil
-		}
+		return c.confirmSharedDataGone(ctx, ref.BackingID)
 	}
 	if err != nil {
 		return err
@@ -418,12 +415,19 @@ func (c *client) deleteSharedEndpoint(ctx context.Context, svc *sharedService) e
 func (c *client) deleteReusedSharedData(ctx context.Context, svc *sharedService) error {
 	vol, err := c.GetVolumeByID(ctx, svc.dataID)
 	if errors.Is(err, ErrNotFound) {
-		return nil
+		return c.confirmSharedDataGone(ctx, svc.dataID)
 	}
 	if err != nil {
 		return err
 	}
+	ownedName := vol.Name
+	if ownedName == "" || ownedName != svc.ownedDataName {
+		return errors.New("SharedFS DATA no longer matches this PVC")
+	}
 	if vol.VirtualMachineID != "" {
+		if vol.VirtualMachineID != svc.fs.text("virtualmachineid") {
+			return errors.New("SharedFS DATA moved to another VM")
+		}
 		instance := svc.instance.text("id")
 		if err := c.sharedJob(ctx, "detachStorageServiceBackingVolume",
 			sharedArgs{"instanceid": instance, "volumeid": svc.dataID}); err != nil {
@@ -433,7 +437,7 @@ func (c *client) deleteReusedSharedData(ctx context.Context, svc *sharedService)
 		// job released the backing volume before passing it to DeleteVolume.
 		vol, err = c.GetVolumeByID(ctx, svc.dataID)
 		if errors.Is(err, ErrNotFound) {
-			return nil
+			return c.confirmSharedDataGone(ctx, svc.dataID)
 		}
 		if err != nil {
 			return err
@@ -443,7 +447,29 @@ func (c *client) deleteReusedSharedData(ctx context.Context, svc *sharedService)
 		}
 	}
 
-	return c.DeleteVolume(ctx, svc.dataID)
+	if vol.VirtualMachineID != "" || vol.Name == "" || vol.Name != ownedName {
+		return errors.New("SharedFS DATA ownership changed during detach")
+	}
+	if err := c.DeleteVolume(ctx, svc.dataID); err != nil && !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	return c.confirmSharedDataGone(ctx, svc.dataID)
+}
+
+// The SDK's GetVolumeByID can map a failed lookup with count zero to ErrNotFound.
+// Require a successful, explicitly empty list before releasing the PVC credentials.
+func (c *client) confirmSharedDataGone(ctx context.Context, id string) error {
+	if id == "" {
+		return errors.New("missing SharedFS DATA identity")
+	}
+	result, err := c.sharedCall(ctx, sharedListVolumes, sharedArgs{"id": id})
+	if err != nil {
+		return err
+	}
+	if result.text("count") != "0" || len(result.rows("volume")) != 0 {
+		return fmt.Errorf("SharedFS DATA %s deletion not confirmed; inspect the remaining volume in Mold", id)
+	}
+	return nil
 }
 
 func (c *client) destroyOwnedSharedService(ctx context.Context, svc *sharedService) error {
