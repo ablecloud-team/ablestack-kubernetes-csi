@@ -178,6 +178,8 @@ func (c *client) sharedConfigure(ctx context.Context, instance, key, api string,
 	}
 }
 
+var errSharedPreparationInterrupted = errors.New("Mold confirmed interrupted preparation without application")
+
 var errSharedWriter = errors.New("Mold SharedFS configuration writer active")
 
 func waitSharedWriter(ctx context.Context, attempt int) error {
@@ -194,13 +196,37 @@ func waitSharedWriter(ctx context.Context, attempt int) error {
 }
 
 // Query only the operation bound to this mutation. Never resubmit an ambiguous write here.
-func (c *client) observeSharedWrite(ctx context.Context, instance, request string, cause error) error {
+func (c *client) observeSharedWrite(ctx context.Context, instance, request string, intent sharedArgs, revision int64, cause error) error {
+	query := maps.Clone(intent)
+	query["previousrequestid"] = request
+	wire, err := json.Marshal(query)
+	if err != nil {
+		return cause
+	}
 	for attempt := 0; attempt <= 5; attempt++ {
-		rows, err := c.sharedList(ctx, "listStorageServiceConfigurationOperations", sharedArgs{"instanceid": instance, "requestid": request})
-		if err != nil || len(rows) != 1 || rows[0].text("instanceid") != instance || rows[0].text("requestid") != request {
+		report, err := c.sharedCall(ctx, "preflightStorageServiceConfiguration", sharedArgs{"instanceid": instance, "intent": string(wire)})
+		if err != nil {
 			return cause
 		}
-		switch rows[0].text("state") {
+		var state sharedReply
+		if json.Unmarshal(report["configurationpreflight"], &state) != nil {
+			return cause
+		}
+		check, err := oneShared(state.rows("checks"), "code", "PREVIOUS_REQUEST")
+		if err != nil {
+			return cause
+		}
+		var op sharedReply
+		if json.Unmarshal(check["operation"], &op) != nil || op.text("baserevision") != strconv.FormatInt(revision, 10) {
+			return cause
+		}
+		switch op.text("state") {
+		case "ROLLED_BACK":
+			if op.text("nextaction") == "RECHECK" && op.text("failurecode") == "PREPARATION_INTERRUPTED" &&
+				state.text("status") == "READY" && state.text("revision") == op.text("baserevision") {
+				return errSharedPreparationInterrupted
+			}
+			return cause
 		case "COMMITTED":
 			return nil
 		case "RECOVERY_REQUIRED":
@@ -273,7 +299,16 @@ func (c *client) configureOnce(ctx context.Context, instance, key, api string, a
 	}
 
 	if err := c.sharedJob(ctx, api, args); err != nil {
-		return c.observeSharedWrite(ctx, instance, args["requestid"].(string), err)
+		request := args["requestid"].(string)
+		observed := c.observeSharedWrite(ctx, instance, request, intent, observation.Revision, err)
+		if !errors.Is(observed, errSharedPreparationInterrupted) {
+			return observed
+		}
+		// One deterministic successor, only after explicit operator reconciliation.
+		args["requestid"] = requestUUID(request + ":rechecked")
+		if retryErr := c.sharedJob(ctx, api, args); retryErr != nil {
+			return c.observeSharedWrite(ctx, instance, args["requestid"].(string), intent, observation.Revision, retryErr)
+		}
 	}
 	return nil
 }
