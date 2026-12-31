@@ -363,7 +363,14 @@ func (c *client) configureOnce(ctx context.Context, instance, key, api string, a
 		if !errors.Is(observed, errSharedPreparationRechecked) {
 			return observed
 		}
-		if attempt >= 2 {
+		// Historical failures share deterministic IDs across controller restarts.
+		// Allow a final, delayed ACL-only attempt after three explicit receipts.
+		// Do not extend the budget for endpoint deletion or any create.
+		if attempt == 2 && retryableSharedACLRemoval(intent) {
+			if err := waitSharedWriter(ctx, attempt); err != nil {
+				return err
+			}
+		} else if attempt >= 2 {
 			return fmt.Errorf("Mold %s request %s was not applied after rechecks; inspect configuration history", api, request)
 		}
 		args["requestid"] = requestUUID(request + ":rechecked")
