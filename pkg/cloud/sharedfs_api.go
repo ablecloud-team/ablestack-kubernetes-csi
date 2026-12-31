@@ -179,7 +179,7 @@ func (c *client) sharedConfigure(ctx context.Context, instance, key, api string,
 	}
 }
 
-var errSharedPreparationInterrupted = errors.New("Mold confirmed interrupted preparation without application")
+var errSharedPreparationRechecked = errors.New("Mold confirmed non-application after preparation")
 
 var errSharedWriter = errors.New("Mold SharedFS configuration writer active")
 
@@ -223,9 +223,10 @@ func (c *client) observeSharedWrite(ctx context.Context, instance, request strin
 		}
 		switch op.text("state") {
 		case "ROLLED_BACK":
-			if op.text("nextaction") == "RECHECK" && op.text("failurecode") == "PREPARATION_INTERRUPTED" &&
+			if op.text("nextaction") == "RECHECK" && (op.text("failurecode") == "PREPARATION_INTERRUPTED" ||
+				(op.text("failurecode") == "PREPARATION_REJECTED" && intent["api"] == "deleteStorageIscsiAcl" && intent["resourceid"] != nil)) &&
 				state.text("status") == "READY" && state.text("revision") == op.text("baserevision") {
-				return errSharedPreparationInterrupted
+				return errSharedPreparationRechecked
 			}
 			return cause
 		case "COMMITTED":
@@ -305,10 +306,10 @@ func (c *client) configureOnce(ctx context.Context, instance, key, api string, a
 	if err := c.sharedJob(ctx, api, args); err != nil {
 		request := args["requestid"].(string)
 		observed := c.observeSharedWrite(ctx, instance, request, intent, observation.Revision, err)
-		if !errors.Is(observed, errSharedPreparationInterrupted) {
+		if !errors.Is(observed, errSharedPreparationRechecked) {
 			return observed
 		}
-		// One deterministic successor, only after explicit operator reconciliation.
+		// One deterministic successor after confirmed non-application and a fresh READY preflight.
 		args["requestid"] = requestUUID(request + ":rechecked")
 		if retryErr := c.sharedJob(ctx, api, args); retryErr != nil {
 			return c.observeSharedWrite(ctx, instance, args["requestid"].(string), intent, observation.Revision, retryErr)
@@ -374,7 +375,7 @@ func (c *client) CreateSharedFS(ctx context.Context, req SharedFSRequest) (*Shar
 		return nil, err
 	}
 	if fs.text("state") != sharedReady || fs.text("volumeid") == "" || fs.text("virtualmachineid") == "" {
-		return nil, fmt.Errorf("the Mold SharedFS %s is not ready", fs.text("id"))
+		return nil, fmt.Errorf("Mold SharedFS %s is %s; waiting for VM and DATA. Check creation events and HA offering in Mold; retain this PVC", fs.text("id"), fs.text("state"))
 	}
 	volume, err := c.GetVolumeByID(ctx, fs.text("volumeid"))
 	if err != nil {
@@ -397,7 +398,10 @@ func (c *client) createSharedDataVolume(ctx context.Context, req SharedFSRequest
 	if err != nil {
 		return nil, err
 	}
-	if svc.network != req.NetworkID || svc.fs.text("state") != sharedReady {
+	if svc.network != req.NetworkID {
+		return nil, errors.New("Existing SharedFS network differs from the requested Kubernetes network")
+	}
+	if svc.fs.text("state") != sharedReady {
 		return nil, errors.New("the existing SharedFS is not ready in the requested network")
 	}
 	name := sharedDataName(cluster.text("id"), req.Name)
@@ -472,6 +476,7 @@ func (c *client) referencedSharedService(ctx context.Context, ref SharedFSRefere
 }
 
 type sharedService struct {
+	vmState                     string
 	dataID, mode, ownedDataName string
 	fs, instance                sharedReply
 	ip                          string
@@ -512,7 +517,7 @@ func (c *client) sharedService(ctx context.Context, id string) (*sharedService, 
 	protocol := parts[len(parts)-1]
 
 	return &sharedService{
-		fs: fs, instance: instance, ip: nics[0].text("ipaddress"),
+		fs: fs, instance: instance, ip: nics[0].text("ipaddress"), vmState: vm.text("state"),
 		protocol: protocol, network: nics[0].text("networkid"),
 	}, nil
 }

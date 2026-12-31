@@ -265,6 +265,9 @@ func (c *client) PublishSharedFS(ctx context.Context, ref SharedFSReference, nod
 	if err != nil {
 		return nil, err
 	}
+	if svc.fs.text("state") != sharedReady || svc.vmState != "Running" || svc.dataID == "" || svc.ip == "" {
+		return nil, fmt.Errorf("SharedFS %s awaits a Running VM, service IP and DATA before %s publication; keep the original PVC", ref.ID, ref.Protocol)
+	}
 	nodeIP, err := c.sharedNode(ctx, nodeID, svc.network)
 	if err != nil {
 		return nil, err
