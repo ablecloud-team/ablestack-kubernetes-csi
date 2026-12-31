@@ -67,11 +67,15 @@ func (ns *nodeServer) stageNetworkBlock(ctx context.Context, req *csi.NodeStageV
 			return status.Error(codes.FailedPrecondition, "SharedFS block endpoint changed after staging")
 		}
 		session.Device = previous.Device
+		session.WWID = previous.WWID
 	} else if !os.IsNotExist(err) {
 		return status.Error(codes.FailedPrecondition, "SharedFS session record is invalid")
 	}
 	device, err := findSharedDevice(session)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			return status.Error(codes.FailedPrecondition, "SharedFS endpoint is ambiguous or invalid")
+		}
 		if err := writeSharedSession(target, session); err != nil {
 			return status.Error(codes.Internal, "Unable to record SharedFS session intent")
 		}
@@ -83,9 +87,11 @@ func (ns *nodeServer) stageNetworkBlock(ctx context.Context, req *csi.NodeStageV
 			return status.Error(codes.Unavailable, "SharedFS target device is not available")
 		}
 	}
-	if session.Device != "" && session.Device != device {
+	wwid := sharedWWID(device)
+	if !session.accepts(device, wwid) {
 		return status.Error(codes.FailedPrecondition, "SharedFS staged device changed")
 	}
+	session.WWID = wwid
 	session.Device = device
 	if err := writeSharedSession(target, session); err != nil {
 		return status.Error(codes.Internal, "Unable to persist SharedFS device identity")
@@ -157,6 +163,28 @@ func waitForSharedDevice(ctx context.Context, session sharedSession) (string, er
 	}
 }
 
+// Only persistent SCSI designators or NVMe namespace identifiers are portable.
+// A serial-derived "nvme.*" fallback cannot authorize a path change.
+func sharedWWID(device string) string {
+	base := filepath.Join("/sys/class/block", filepath.Base(device))
+	for _, name := range []string{"wwid", "device/wwid"} {
+		value := strings.ToLower(readTrimmed(filepath.Join(base, name)))
+		if strings.HasPrefix(value, "naa.") || strings.HasPrefix(value, "eui.") || strings.HasPrefix(value, "uuid.") {
+			_, suffix, _ := strings.Cut(value, ".")
+			if strings.Trim(suffix, "0-") != "" {
+				return value
+			}
+		}
+	}
+	return ""
+}
+func (s sharedSession) accepts(device, wwid string) bool {
+	if s.WWID != "" {
+		return wwid == s.WWID
+	}
+	return s.Device == "" || s.Device == device
+}
+
 func findSharedDevice(s sharedSession) (string, error) {
 	if err := verifySharedDeviceSession(s); err != nil {
 		return "", err
@@ -169,6 +197,7 @@ func findSharedDevice(s sharedSession) (string, error) {
 
 		return "", os.ErrNotExist
 	}
+	var selected string
 	devices, _ := filepath.Glob("/sys/class/block/nvme*n*")
 	for _, path := range devices {
 		name := filepath.Base(path)
@@ -181,10 +210,16 @@ func findSharedDevice(s sharedSession) (string, error) {
 		}
 		device := "/dev/" + name
 		if blockDevice(device) {
-			return device, nil
+			if selected != "" {
+				return "", errors.New("ambiguous SharedFS NVMe namespace")
+			}
+			selected = device
 		}
 	}
 
+	if selected != "" {
+		return selected, nil
+	}
 	return "", os.ErrNotExist
 }
 
@@ -371,6 +406,9 @@ func ensureSharedDetachSafe(s sharedSession) error {
 	}
 	if device == "" {
 		return nil
+	}
+	if !s.accepts(device, sharedWWID(device)) {
+		return errors.New("SharedFS device identity changed before logout")
 	}
 	base := filepath.Join("/sys/class/block", filepath.Base(device))
 	holders, err := os.ReadDir(filepath.Join(base, "holders"))

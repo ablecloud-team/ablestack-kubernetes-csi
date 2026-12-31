@@ -53,3 +53,14 @@ func TestNVMeNamespaceEndpointWithAndWithoutMultipath(t *testing.T) {
 		}
 	}
 }
+
+func TestSharedDeviceIdentity(t *testing.T) {
+	s := sharedSession{Target: "iqn.2026-01.com.ablecloud:fixture-a", Unit: 0, Device: "/dev/sdc", WWID: "naa.6001405abcdef012"}
+	if !s.accepts("/dev/sdd", s.WWID) || s.accepts("/dev/sdc", "naa.6001405abcdef013") || s.accepts("/dev/sdd", "") {
+		t.Fatal("changed identity or missing proof")
+	}
+	s.WWID = ""
+	if s.accepts("/dev/sdd", "naa.6001405abcdef012") {
+		t.Fatal("legacy record without WWID allowed path change")
+	}
+}

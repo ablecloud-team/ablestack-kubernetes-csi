@@ -185,6 +185,7 @@ func sharedSecretFile(contents []byte) (string, func(), error) {
 }
 
 type sharedSession struct {
+	WWID     string `json:"wwid,omitempty"`
 	Protocol string `json:"Protocol"`
 	Server   string `json:"Server"`
 	Target   string `json:"Target"`
@@ -288,7 +289,7 @@ func (ns *nodeServer) prepareSharedBlockTarget(staging, target, protocol string)
 		return "", status.Error(codes.FailedPrecondition, "SharedFS block session is not staged")
 	}
 	device, err := findSharedDevice(session)
-	if err != nil || device != session.Device {
+	if err != nil || !session.accepts(device, sharedWWID(device)) {
 		return "", status.Error(codes.FailedPrecondition, "SharedFS staged device identity changed")
 	}
 	if err := ns.mounter.MakeDir(filepath.Dir(target)); err != nil {
