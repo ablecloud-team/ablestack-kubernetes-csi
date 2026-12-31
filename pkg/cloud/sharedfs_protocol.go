@@ -103,7 +103,12 @@ func (c *client) sharedResource(ctx context.Context, svc *sharedService) (shared
 		return nil, err
 	}
 	if svc.protocol == SharedFSNFS || svc.protocol == SharedFSSMB {
-		return oneShared(values, "name", svc.shareName())
+		share, err := oneShared(values, "name", svc.shareName())
+		if err == nil && (svc.dataID == "" || (share.text("volumeid") != svc.dataID && share.text("volumeuuid") != svc.dataID)) {
+			return nil, errors.New("SharedFS share name conflicts with a different or unverified DATA volume; check ownership in Mold")
+		}
+
+		return share, err
 	}
 
 	return oneShared(values, "targetname", svc.targetName())
@@ -194,6 +199,19 @@ func (c *client) sharedAccessList(ctx context.Context, protocol, id string) ([]s
 	return c.sharedList(ctx, api.listACL, sharedArgs{api.aclRef: id})
 }
 
+// Only an exact host ACL is interchangeable with its /32 spelling.
+func matchesSharedPrincipal(row sharedReply, protocol, p string) bool {
+	if p == "" {
+		return false
+	}
+	actual := row.text(protocols[protocol].principalField)
+	if actual == "" {
+		actual = row.text("principal")
+	}
+
+	return actual == p || (protocol == SharedFSNFS && actual == p+"/32")
+}
+
 func (c *client) grantSharedAccess(ctx context.Context, svc *sharedService, id, p string, secrets map[string]string) error {
 	if svc.protocol == SharedFSSMB {
 		return nil
@@ -204,12 +222,26 @@ func (c *client) grantSharedAccess(ctx context.Context, svc *sharedService, id, 
 		return err
 	}
 	for _, rule := range rows {
-		if rule.text("principal") == p || rule.text(api.principalField) == p {
+		if matchesSharedPrincipal(rule, svc.protocol, p) {
 			return nil
 		}
 	}
 	if svc.protocol != SharedFSNFS && len(rows) != 0 {
-		return fmt.Errorf("%w: SharedFS block target has a different initiator", ErrAlreadyExists)
+		for _, rule := range rows {
+			prior := rule.text(api.principalField)
+			if prior == "" {
+				prior = rule.text("principal")
+			}
+			prefix := "iqn.2026-01.com.ablecloud:cks."
+			if svc.protocol == SharedFSNVMeOF {
+				prefix = "nqn.2014-08.org.nvmexpress:uuid:"
+			}
+			if !strings.HasPrefix(prior, prefix) {
+				return fmt.Errorf("%w: SharedFS target %s has a foreign initiator; check ownership in Mold", ErrAlreadyExists, id)
+			}
+		}
+
+		return fmt.Errorf("SharedFS target %s awaiting previous initiator release for %s; check the previous VolumeAttachment and session in Mold", id, p)
 	}
 	params := sharedArgs{api.aclRef: id, api.principalField: p}
 	intent := sharedArgs{"api": api.createACL}
@@ -236,6 +268,9 @@ func (c *client) PublishSharedFS(ctx context.Context, ref SharedFSReference, nod
 	if err != nil {
 		return nil, err
 	}
+	if svc.fs.text("state") != sharedReady || svc.vmState != "Running" || svc.dataID == "" || svc.ip == "" {
+		return nil, fmt.Errorf("SharedFS %s awaits a Running VM, service IP and DATA before %s publication; keep the original PVC", ref.ID, ref.Protocol)
+	}
 	nodeIP, err := c.sharedNode(ctx, nodeID, svc.network)
 	if err != nil {
 		return nil, err
@@ -249,6 +284,14 @@ func (c *client) PublishSharedFS(ctx context.Context, ref SharedFSReference, nod
 	}
 	if err != nil {
 		return nil, err
+	}
+	// A deferred NFS export is not published until the first scoped ACL.
+	// Only allow that transition for the same DATA and export identity.
+	deferred := svc.protocol == SharedFSNFS && resource.text("state") == sharedAllocated && resource.text("id") != ""
+	if !deferred && (svc.protocol == SharedFSNFS || svc.protocol == SharedFSSMB) {
+		if err := verifyPublishedShare(svc, resource); err != nil {
+			return nil, err
+		}
 	}
 	api := protocols[svc.protocol]
 	receipt := &SharedFSPublish{Server: svc.ip, Port: api.port, DeviceID: svc.dataID}
@@ -270,8 +313,36 @@ func (c *client) PublishSharedFS(ctx context.Context, ref SharedFSReference, nod
 	if err := c.grantSharedAccess(ctx, svc, resource.text("id"), sharedPrincipal(svc.protocol, nodeID, nodeIP), secrets); err != nil {
 		return nil, err
 	}
+	if deferred {
+		published, err := c.sharedResource(ctx, svc)
+		if err != nil {
+			return nil, err
+		}
+		if published.text("id") != resource.text("id") {
+			return nil, errors.New("SharedFS NFS export changed during ACL activation; check ownership in Mold")
+		}
+		if err := verifyPublishedShare(svc, published); err != nil {
+			return nil, err
+		}
+	}
 
 	return receipt, nil
+}
+
+func verifyPublishedShare(svc *sharedService, resource sharedReply) error {
+	// Mold's default NFS layout has no separate directory bind. In that
+	// layout only, require both the exact device and the canonical export.
+	legacyNFS := svc.protocol == SharedFSNFS && resource.text("pathstatus") == "LEGACY" &&
+		resource.text("mappingstatus") == "EXACT" && resource.text("runtimedevicepath") != "" &&
+		svc.dataID != "" && resource.text("volumeuuid") == svc.dataID &&
+		resource.text("volumemountpath") == "/srv/ablestack-storage/volumes/"+svc.dataID &&
+		resource.text("path") == "/export/"+svc.shareName() &&
+		resource.text("relativepath") == "export/"+svc.shareName()
+	if resource.text("state") != sharedReady || (resource.text("pathstatus") != "VERIFIED" && !legacyNFS) {
+		return fmt.Errorf("SharedFS %s share %s awaits Ready and DATA validation (path %s, mapping %s); check configuration history before retrying the same PVC", svc.protocol, resource.text("id"), resource.text("pathstatus"), resource.text("mappingstatus"))
+	}
+
+	return nil
 }
 
 func (c *client) UnpublishSharedFS(ctx context.Context, ref SharedFSReference, nodeID string) error {
@@ -300,7 +371,7 @@ func (c *client) UnpublishSharedFS(ctx context.Context, ref SharedFSReference, n
 		return err
 	}
 	for _, item := range acl {
-		if item.text("principal") != p && item.text(api.principalField) != p {
+		if !matchesSharedPrincipal(item, svc.protocol, p) {
 			continue
 		}
 		intent := sharedArgs{"api": api.removeACL, "resourceid": item.text("id")}
@@ -308,7 +379,23 @@ func (c *client) UnpublishSharedFS(ctx context.Context, ref SharedFSReference, n
 			intent["nfsclientpolicy"] = sharedArgs{}
 		}
 
-		return c.sharedConfigure(ctx, svc.instance.text("id"), item.text("id"), api.removeACL, sharedArgs{"id": item.text("id")}, intent)
+		if item.text("id") == "" {
+			return errors.New("SharedFS ACL identity unavailable")
+		}
+		if err := c.sharedConfigure(ctx, svc.instance.text("id"), item.text("id"), api.removeACL, sharedArgs{"id": item.text("id")}, intent); err != nil {
+			return err
+		}
+		after, err := c.sharedAccessList(ctx, svc.protocol, resource.text("id"))
+		if err != nil {
+			return err
+		}
+		for _, remaining := range after {
+			if remaining.text("id") == item.text("id") || matchesSharedPrincipal(remaining, svc.protocol, p) {
+				return fmt.Errorf("SharedFS access for node %s is still present on %s; waiting for verified removal", nodeID, resource.text("id"))
+			}
+		}
+
+		return nil
 	}
 
 	return nil
@@ -338,15 +425,12 @@ func (c *client) DeleteSharedFS(ctx context.Context, ref SharedFSReference) erro
 	}
 	svc, err := c.referencedSharedService(ctx, ref)
 	if errors.Is(err, ErrNotFound) && ref.Mode == SharedFSReuse {
-		_, dataErr := c.GetVolumeByID(ctx, ref.BackingID)
-		if errors.Is(dataErr, ErrNotFound) {
-			return nil
-		}
+		return c.confirmSharedDataGone(ctx, ref.BackingID)
 	}
 	if err != nil {
 		return err
 	}
-	if err := c.deleteSharedEndpoint(ctx, svc); err != nil {
+	if err := c.deleteSharedEndpoint(ctx, svc, ref.Mode == SharedFSNew && c.clusterUUID != "" && ref.PVCID != ""); err != nil {
 		return err
 	}
 	if ref.Mode == SharedFSReuse {
@@ -356,7 +440,7 @@ func (c *client) DeleteSharedFS(ctx context.Context, ref SharedFSReference) erro
 	return c.destroyOwnedSharedService(ctx, svc)
 }
 
-func (c *client) deleteSharedEndpoint(ctx context.Context, svc *sharedService) error {
+func (c *client) deleteSharedEndpoint(ctx context.Context, svc *sharedService, dedicated bool) error {
 	resource, err := c.sharedResource(ctx, svc)
 	if errors.Is(err, ErrNotFound) {
 		return nil
@@ -366,7 +450,11 @@ func (c *client) deleteSharedEndpoint(ctx context.Context, svc *sharedService) e
 	}
 	instance := svc.instance.text("id")
 	remove := func(api, id string) error {
-		return c.sharedConfigure(ctx, instance, id, api, sharedArgs{"id": id}, sharedArgs{"api": api, "resourceid": id})
+		if id == "" || instance == "" {
+			return errors.New("missing SharedFS endpoint identity")
+		}
+		// Only DeleteSharedFS has validated this dedicated service against the cluster and PVC.
+		return c.configureSharedResource(ctx, instance, id, api, sharedArgs{"id": id}, sharedArgs{"api": api, "resourceid": id}, dedicated)
 	}
 	if svc.protocol == SharedFSNVMeOF {
 		namespace, err := c.sharedNamespace(ctx, svc)
@@ -386,10 +474,17 @@ func (c *client) deleteSharedEndpoint(ctx context.Context, svc *sharedService) e
 func (c *client) deleteReusedSharedData(ctx context.Context, svc *sharedService) error {
 	vol, err := c.GetVolumeByID(ctx, svc.dataID)
 	if errors.Is(err, ErrNotFound) {
-		return nil
+		return c.confirmSharedDataGone(ctx, svc.dataID)
 	}
 	if err != nil {
 		return err
+	}
+	ownedName := vol.Name
+	if ownedName == "" || ownedName != svc.ownedDataName {
+		return errors.New("SharedFS DATA no longer matches this PVC")
+	}
+	if vol.VirtualMachineID != "" && vol.VirtualMachineID != svc.fs.text("virtualmachineid") {
+		return errors.New("SharedFS DATA moved to another VM")
 	}
 	if vol.VirtualMachineID != "" {
 		instance := svc.instance.text("id")
@@ -401,7 +496,7 @@ func (c *client) deleteReusedSharedData(ctx context.Context, svc *sharedService)
 		// job released the backing volume before passing it to DeleteVolume.
 		vol, err = c.GetVolumeByID(ctx, svc.dataID)
 		if errors.Is(err, ErrNotFound) {
-			return nil
+			return c.confirmSharedDataGone(ctx, svc.dataID)
 		}
 		if err != nil {
 			return err
@@ -411,7 +506,31 @@ func (c *client) deleteReusedSharedData(ctx context.Context, svc *sharedService)
 		}
 	}
 
-	return c.DeleteVolume(ctx, svc.dataID)
+	if vol.VirtualMachineID != "" || vol.Name == "" || vol.Name != ownedName {
+		return errors.New("SharedFS DATA ownership changed during detach")
+	}
+	if err := c.DeleteVolume(ctx, svc.dataID); err != nil && !errors.Is(err, ErrNotFound) {
+		return err
+	}
+
+	return c.confirmSharedDataGone(ctx, svc.dataID)
+}
+
+// The SDK's GetVolumeByID can map a failed lookup with count zero to ErrNotFound.
+// Require a successful, explicitly empty list before releasing the PVC credentials.
+func (c *client) confirmSharedDataGone(ctx context.Context, id string) error {
+	if id == "" {
+		return errors.New("missing SharedFS DATA identity")
+	}
+	result, err := c.sharedCall(ctx, sharedListVolumes, sharedArgs{"id": id})
+	if err != nil {
+		return err
+	}
+	if result.text("count") != "0" || len(result.rows("volume")) != 0 {
+		return fmt.Errorf("SharedFS DATA %s deletion not confirmed; inspect the remaining volume in Mold", id)
+	}
+
+	return nil
 }
 
 func (c *client) destroyOwnedSharedService(ctx context.Context, svc *sharedService) error {

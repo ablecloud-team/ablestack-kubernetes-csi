@@ -25,10 +25,12 @@ import (
 	"errors"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/cloud"
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -69,6 +71,41 @@ func (ns *nodeServer) stageSharedVolume(ctx context.Context, req *csi.NodeStageV
 	return &csi.NodeStageVolumeResponse{}, nil
 }
 
+// inspectSMB never unmounts a live bind or probes an unknown filesystem.
+func inspectSMB(ctx context.Context, path, source string) (bool, error) {
+	raw, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil || !filepath.IsAbs(path) || strings.ContainsAny(path, " \t\r\n\\") {
+		return false, status.Error(codes.FailedPrecondition, "Cannot verify SMB mount identity")
+	}
+	matched := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		left, right, ok := strings.Cut(line, " - ")
+		fields := strings.Fields(left)
+		if len(fields) < 5 || fields[4] != filepath.Clean(path) {
+			continue
+		}
+		device := strings.Fields(right)
+		if !ok || matched || len(device) < 2 || device[0] != "cifs" || device[1] != source || fields[3] != "/" {
+			return false, status.Error(codes.FailedPrecondition, "SMB mount source differs or is ambiguous; drain consumers and verify PVC")
+		}
+		matched = true
+	}
+	if !matched {
+		return false, nil
+	}
+	probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if !filepath.IsAbs(path) {
+		return false, status.Error(codes.InvalidArgument, "absolute SMB mount path required")
+	}
+	cmd := exec.CommandContext(probe, "stat", "-f", "--", filepath.Clean(path)) // #nosec G204 -- absolute path after end-of-options, without a shell.
+	if cmd.Run() != nil {
+		return true, status.Error(codes.Unavailable, "SMB mount not responding; check Mold sessions, drain consumers and recreate Pod with same PVC if needed")
+	}
+
+	return true, nil
+}
+
 func (ns *nodeServer) stageFileShare(ctx context.Context, req *csi.NodeStageVolumeRequest, protocol string) error {
 	pub := req.GetPublishContext()
 	if !sharedExportPath.MatchString(pub["share"]) {
@@ -83,7 +120,20 @@ func (ns *nodeServer) stageFileShare(ctx context.Context, req *csi.NodeStageVolu
 	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
 		return status.Error(codes.InvalidArgument, "Invalid SharedFS port")
 	}
-	mounted, err := ns.isMounted(ctx, target)
+	var mounted bool
+	var err error
+	if protocol == cloud.SharedFSSMB {
+		if req.GetSecrets()["password"] == "" || pub["username"] == "" {
+			return status.Error(codes.InvalidArgument, "SMB credentials missing; check node-stage-secret-name and node-stage-secret-namespace")
+		}
+		mounted, err = inspectSMB(ctx, target, source)
+		if mounted || err != nil {
+			return err
+		}
+	} else {
+		mounted, err = ns.isMounted(ctx, target)
+	}
+
 	if mounted {
 		device, _, err := ns.mounter.GetDeviceName(target)
 		if err != nil || device != source {
@@ -113,6 +163,10 @@ func (ns *nodeServer) stageFileShare(ctx context.Context, req *csi.NodeStageVolu
 		options = append(options, "credentials="+file)
 	}
 	if err := ns.mounter.Mount(source, target, filesystem, options); err != nil {
+		if protocol == cloud.SharedFSSMB && (errors.Is(err, os.ErrPermission) || strings.Contains(strings.ToLower(err.Error()), "permission denied")) {
+			return status.Error(codes.PermissionDenied, "SMB access denied; verify the PV stage Secret and Mold client ACL before retry")
+		}
+
 		return status.Errorf(codes.Unavailable, "%s mount failed for SharedFS %s", protocol, req.GetVolumeId())
 	}
 
@@ -137,6 +191,7 @@ func sharedSecretFile(contents []byte) (string, func(), error) {
 }
 
 type sharedSession struct {
+	WWID     string `json:"wwid,omitempty"`
 	Protocol string `json:"Protocol"`
 	Server   string `json:"Server"`
 	Target   string `json:"Target"`
@@ -186,7 +241,26 @@ func (ns *nodeServer) publishSharedNode(ctx context.Context, req *csi.NodePublis
 	if !sharedCapabilities(route, []*csi.VolumeCapability{capability}) || staging == "" || target == "" {
 		return nil, status.Error(codes.InvalidArgument, "Invalid SharedFS publication parameters")
 	}
-	mounted, err := ns.isMounted(ctx, target)
+	var mounted bool
+	var err error
+	if route == cloud.SharedFSSMB {
+		pub := req.GetPublishContext()
+		source := "//" + pub["server"] + pub["share"]
+		ok, e := inspectSMB(ctx, staging, source)
+		if e != nil {
+			return nil, e
+		}
+		if !ok {
+			return nil, status.Error(codes.FailedPrecondition, "Stage the SMB share before publishing")
+		}
+		mounted, err = inspectSMB(ctx, target, source)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		mounted, err = ns.isMounted(ctx, target)
+	}
+
 	if mounted {
 		return &csi.NodePublishVolumeResponse{}, nil
 	}
@@ -221,7 +295,7 @@ func (ns *nodeServer) prepareSharedBlockTarget(staging, target, protocol string)
 		return "", status.Error(codes.FailedPrecondition, "SharedFS block session is not staged")
 	}
 	device, err := findSharedDevice(session)
-	if err != nil || device != session.Device {
+	if err != nil || !session.accepts(device, sharedWWID(device)) {
 		return "", status.Error(codes.FailedPrecondition, "SharedFS staged device identity changed")
 	}
 	if err := ns.mounter.MakeDir(filepath.Dir(target)); err != nil {
@@ -257,8 +331,14 @@ func (ns *nodeServer) unstageSharedVolume(ctx context.Context, req *csi.NodeUnst
 	if err != nil {
 		return nil, status.Error(codes.FailedPrecondition, "SharedFS session metadata is invalid")
 	}
-	if err := detachSharedDevice(ctx, session); err != nil {
-		return nil, status.Errorf(codes.Unavailable, "Unable to end SharedFS %s session", session.Protocol)
+	var initiator string
+	if session.Protocol == cloud.SharedFSISCSI {
+		if vm, e := ns.connector.GetNodeInfo(ctx, ns.nodeName); e == nil && vm.ID != "" {
+			initiator = "iqn.2026-01.com.ablecloud:cks." + vm.ID
+		}
+	}
+	if err := detachSharedDevice(ctx, session, initiator); err != nil {
+		return nil, status.Errorf(codes.Unavailable, "Unable to end SharedFS %s session: %.120s", session.Protocol, err.Error())
 	}
 	if err := os.Remove(sharedSessionPath(target)); err != nil && !os.IsNotExist(err) {
 		return nil, status.Error(codes.Internal, "Unable to remove the SharedFS session record")

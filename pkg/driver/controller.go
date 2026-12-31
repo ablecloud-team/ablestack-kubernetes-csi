@@ -46,6 +46,7 @@ var onlyVolumeCapAccessMode = csi.VolumeCapability_AccessMode{
 }
 
 type controllerServer struct {
+	sharedWriters sharedWriterQueue
 	csi.UnimplementedControllerServer
 	// connector is the CloudStack client interface
 	connector cloud.Interface

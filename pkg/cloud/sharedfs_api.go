@@ -26,10 +26,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/rand/v2"
+	"net/netip"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ablecloud-team/ablestack-mold-go/v2/cloudstack"
 )
@@ -84,7 +87,7 @@ func (c *client) sharedCall(ctx context.Context, api string, args sharedArgs) (s
 	if err := http.CustomRequest(api, p, &result); err != nil {
 		// Storage configuration operations may contain authentication values.
 		if sensitiveSharedArgs(args) {
-			return nil, fmt.Errorf("the Mold %s authentication configuration failed", api)
+			return nil, fmt.Errorf("the Mold server: %s submission failed; check configuration history (sensitive details withheld)", api)
 		}
 
 		return nil, fmt.Errorf("the Mold %s request failed: %w", api, storageAPIError(err))
@@ -154,7 +157,7 @@ func (c *client) sharedJob(ctx context.Context, api string, args sharedArgs) err
 		}
 		if err != nil {
 			if sensitiveSharedArgs(args) {
-				return fmt.Errorf("the Mold %s authentication job failed", api)
+				return fmt.Errorf("the Mold server: %s job failed; check configuration history (sensitive details withheld)", api)
 			}
 
 			return fmt.Errorf("the Mold %s job failed: %w", api, storageAPIError(err))
@@ -165,6 +168,145 @@ func (c *client) sharedJob(ctx context.Context, api string, args sharedArgs) err
 }
 
 func (c *client) sharedConfigure(ctx context.Context, instance, key, api string, args, intent sharedArgs) error {
+	return c.configureSharedResource(ctx, instance, key, api, args, intent, false)
+}
+
+func (c *client) configureSharedResource(ctx context.Context, instance, key, api string, args, intent sharedArgs, ownedEndpoint bool) error {
+	for attempt := 0; ; attempt++ {
+		err := c.configureOnce(ctx, instance, key, api, args, intent, ownedEndpoint)
+		if !errors.Is(err, errSharedWriter) || attempt >= 5 {
+			return err
+		}
+		if err := waitSharedWriter(ctx, attempt); err != nil {
+			return err
+		}
+	}
+}
+
+const (
+	sharedPreflightReady      = "READY"
+	sharedStageCanceled       = "CANCELLED" //nolint:misspell // Exact Mold wire value.
+	sharedPreparationRejected = "PREPARATION_REJECTED"
+	sharedEnableProtocol      = "enableStorageServiceProtocol"
+	sharedAllocated           = "Allocated"
+)
+
+var errResumeMountedSMB = errors.New("the Mold server confirmed interrupted dedicated SMB preparation")
+
+var errSharedPreparationRechecked = errors.New("the Mold server confirmed non-application after preparation")
+
+var errSharedWriter = errors.New("the Mold SharedFS configuration writer active")
+
+func waitSharedWriter(ctx context.Context, attempt int) error {
+	base := time.Second << min(attempt, 3)
+	// Non-security jitter to avoid synchronized observation by multiple controllers.
+	delay := time.NewTimer(base + time.Duration(rand.Int64N(int64(base/2)))) // #nosec G404
+	defer delay.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-delay.C:
+		return nil
+	}
+}
+
+// Only a specific ACL selected by Unpublish may be retried after Mold
+// confirms non-application at the same revision. Endpoint deletion requires independent ownership checks.
+func retryableSharedACLRemoval(intent sharedArgs) bool {
+	id, ok := intent["resourceid"].(string)
+	if !ok || id == "" {
+		return false
+	}
+	switch intent["api"] {
+	case "deleteStorageIscsiAcl", "deleteStorageNfsAcl", "deleteStorageNvmeOfHostAcl":
+		return true
+	}
+
+	return false
+}
+
+func sharedRollback(state, op sharedReply, intent sharedArgs, ownedEndpoint bool, request string, cause error) error {
+	if op.text("nextaction") != "RECHECK" {
+		return cause
+	}
+	code := op.text("failurecode")
+	ready := state.text("status") == sharedPreflightReady && state.text("revision") == op.text("baserevision")
+	if ready {
+		switch code {
+		case "PREPARATION_INTERRUPTED":
+			if intent["api"] == "createStorageSmbShare" && intent["name"] == "pvc" {
+				if op.text("mountedresumeversion") == "1" {
+					return errResumeMountedSMB
+				}
+
+				return errors.New("interrupted SMB preparation requires mounted DATA recovery support in Mold; preserve the PVC")
+			}
+
+			return errSharedPreparationRechecked
+		case "RESOURCE_OBSERVATION_UNAVAILABLE", sharedPreparationRejected:
+			if (ownedEndpoint && code == sharedPreparationRejected && op.text("operationid") != "" &&
+				(intent["api"] == "deleteStorageSmbShare" || intent["api"] == "deleteStorageIscsiTarget")) || retryableSharedACLRemoval(intent) ||
+				intent["api"] == "createStorageIscsiAcl" || intent["api"] == "createStorageSmbShare" {
+				return errSharedPreparationRechecked
+			}
+		}
+	}
+	switch code {
+	case sharedPreparationRejected, "RESOURCE_OBSERVATION_UNAVAILABLE", "PREPARATION_INTERRUPTED":
+		return fmt.Errorf("the Mold server: request %s was not applied (%s); inspect configuration history before retrying", request, code)
+	}
+
+	return cause
+}
+
+// Query only the operation bound to this mutation. Never resubmit an ambiguous write here.
+func (c *client) observeSharedWrite(ctx context.Context, instance, request string, intent sharedArgs, revision int64, cause error, ownedEndpoint bool) error {
+	query := maps.Clone(intent)
+	query["previousrequestid"] = request
+	wire, err := json.Marshal(query)
+	if err != nil {
+		return cause
+	}
+	for attempt := range 6 {
+		report, err := c.sharedCall(ctx, "preflightStorageServiceConfiguration", sharedArgs{"instanceid": instance, "intent": string(wire)})
+		if err != nil {
+			return cause
+		}
+		var state sharedReply
+		if json.Unmarshal(report["configurationpreflight"], &state) != nil {
+			return cause
+		}
+		check, err := oneShared(state.rows("checks"), "code", "PREVIOUS_REQUEST")
+		if err != nil {
+			return cause
+		}
+		var op sharedReply
+		if json.Unmarshal(check["operation"], &op) != nil || op.text("baserevision") != strconv.FormatInt(revision, 10) {
+			return cause
+		}
+		switch op.text("state") {
+		case "ROLLED_BACK":
+			return sharedRollback(state, op, intent, ownedEndpoint, request, cause)
+		case "COMMITTED":
+			return nil
+		case "RECOVERY_REQUIRED":
+			return fmt.Errorf("the Mold server: SharedFS request %s requires recovery in the operation history before retry", request)
+		case "PENDING", "RUNNING":
+			if attempt == 5 {
+				return fmt.Errorf("the Mold server: SharedFS request %s still running; check operation history", request)
+			}
+			if err := waitSharedWriter(ctx, attempt); err != nil {
+				return err
+			}
+		default:
+			return cause
+		}
+	}
+
+	return cause
+}
+
+func (c *client) configureOnce(ctx context.Context, instance, key, api string, args, intent sharedArgs, ownedEndpoint bool) error {
 	preflight, err := json.Marshal(intent)
 	if err != nil {
 		return fmt.Errorf("encode the Mold %s intent: %w", api, err)
@@ -188,25 +330,76 @@ func (c *client) sharedConfigure(ctx context.Context, instance, key, api string,
 	if err := json.Unmarshal(report["configurationpreflight"], &observation); err != nil {
 		return fmt.Errorf("the Mold %s returned no configuration observation", api)
 	}
+	busy := false
 	for _, check := range observation.Checks {
 		if check.Blocking {
+			if check.Code == "CONFIGURATION_WRITER_ACTIVE" || check.Code == "RUNTIME_WRITER_ACTIVE" {
+				busy = true
+
+				continue
+			}
+			if check.Code == "SMB_CLIENT_ACCESS_LISTENER_FAMILY_UNSUPPORTED" {
+				return fmt.Errorf("the Mold server: SMB requires explicit IPv4 listeners for client ACLs. Review SharedFS %s endpoints before retry (%s)", instance, check.Code)
+			}
+
 			return fmt.Errorf("the Mold %s preflight is blocked: %s", api, check.Code)
 		}
 	}
-	if observation.Status != "READY" {
+	if busy {
+		return errSharedWriter
+	}
+	if observation.Status != sharedPreflightReady {
 		return fmt.Errorf("the Mold %s configuration is not ready", api)
 	}
 	args = maps.Clone(args)
 	args["expectedrevision"] = observation.Revision
-	args["requestid"] = requestUUID(instance + ":" + api + ":" + key + ":" + strconv.FormatInt(observation.Revision, 10))
+	request := requestUUID(instance + ":" + api + ":" + key + ":" + strconv.FormatInt(observation.Revision, 10))
 	if observation.Impact.AckRequired {
+		if api == sharedEnableProtocol && args["protocol"] == "SMB" {
+			return fmt.Errorf("SMB listener change requires administrator review in Mold for instance %s before retry", instance)
+		}
 		if observation.Fingerprint == "" {
 			return fmt.Errorf("the Mold %s returned no impact fingerprint", api)
 		}
 		args["impactack"] = observation.Fingerprint
 	}
 
-	return c.sharedJob(ctx, api, args)
+	return c.submitSharedWrite(ctx, instance, api, args, intent, ownedEndpoint, observation.Revision, request)
+}
+
+func (c *client) submitSharedWrite(ctx context.Context, instance, api string, args, intent sharedArgs, ownedEndpoint bool, revision int64, request string) error {
+	// Use a bounded, deterministic chain. Each successor requires a new
+	// non-application receipt and READY preflight at the unchanged revision.
+	for attempt := 0; ; attempt++ {
+		args["requestid"] = request
+		err := c.sharedJob(ctx, api, args)
+		if err == nil {
+			return nil
+		}
+
+		observed := c.observeSharedWrite(ctx, instance, request, intent, revision, err, ownedEndpoint)
+		if errors.Is(observed, errResumeMountedSMB) && attempt == 0 {
+			// The original public arguments are part of Mold's receipt. The
+			// server checks their digest and only mounts the original DATA.
+			args["requestid"] = requestUUID(request + ":resume-mounted")
+
+			return c.sharedJob(ctx, api, args)
+		}
+		if !errors.Is(observed, errSharedPreparationRechecked) {
+			return observed
+		}
+		// Historical failures share deterministic IDs across controller restarts.
+		// Allow a final, delayed ACL-only attempt after three explicit receipts.
+		// Do not extend the budget for endpoint deletion or any create.
+		if attempt == 2 && retryableSharedACLRemoval(intent) {
+			if err := waitSharedWriter(ctx, attempt); err != nil {
+				return err
+			}
+		} else if attempt >= 2 {
+			return fmt.Errorf("the Mold server: %s request %s was not applied after rechecks; inspect configuration history", api, request)
+		}
+		request = requestUUID(request + ":rechecked")
+	}
 }
 
 func (c *client) clusterForSharedFS(ctx context.Context, networkID string) (sharedReply, error) {
@@ -223,6 +416,15 @@ func (c *client) clusterForSharedFS(ctx context.Context, networkID string) (shar
 
 func sharedName(clusterID, pvcID, protocol string) string {
 	return "cks-pvc-" + strings.ReplaceAll(clusterID, "-", "") + "-" + strings.ReplaceAll(pvcID, "-", "") + "-" + protocol
+}
+
+// Retry only a start failure identified by the original Mold creation receipt.
+// A canceled journal is terminal. Never replace the PVC or manufacture a new ID.
+func retrySharedStart(fs sharedReply, name string) bool {
+	return fs.text("state") == "Error" && fs.text("creationstage") == "START_RETRY" &&
+		fs.text("backingmode") == "NEW" && fs.text("name") == name &&
+		fs.text("creationrequestid") == requestUUID(name) && fs.text("id") != "" &&
+		fs.text("virtualmachineid") != "" && fs.text("vmstate") == "Stopped"
 }
 
 func (c *client) CreateSharedFS(ctx context.Context, req SharedFSRequest) (*SharedFSVolume, error) {
@@ -243,7 +445,15 @@ func (c *client) CreateSharedFS(ctx context.Context, req SharedFSRequest) (*Shar
 		return nil, err
 	}
 	fs, err := oneShared(result, "name", name)
-	if errors.Is(err, ErrNotFound) {
+	if err == nil && fs.text("state") == "Error" {
+		switch fs.text("creationstage") {
+		case sharedStageCanceled:
+			return nil, fmt.Errorf("the Mold server: SharedFS %s allocation canceled; check VM start events and confirm cleanup in Mold before a new request. No automatic replacement", fs.text("id"))
+		case "CLEANUP_PENDING", "CORRUPT", "OBSERVATION_PENDING":
+			return nil, fmt.Errorf("the Mold server: SharedFS %s requires operator review in Mold (%s); preserve the PVC and DATA", fs.text("id"), fs.text("creationstage"))
+		}
+	}
+	if errors.Is(err, ErrNotFound) || (err == nil && retrySharedStart(fs, name)) {
 		params := sharedArgs{
 			"name": name, "requestid": requestUUID(name), "zoneid": cluster.text("zoneid"),
 			"networkid": req.NetworkID, "diskofferingid": req.DiskOfferingID, "storageid": req.StorageID,
@@ -266,7 +476,7 @@ func (c *client) CreateSharedFS(ctx context.Context, req SharedFSRequest) (*Shar
 		return nil, err
 	}
 	if fs.text("state") != sharedReady || fs.text("volumeid") == "" || fs.text("virtualmachineid") == "" {
-		return nil, fmt.Errorf("the Mold SharedFS %s is not ready", fs.text("id"))
+		return nil, fmt.Errorf("the Mold server: SharedFS %s is %s; waiting for VM and DATA. Check creation events and HA offering in Mold; retain this PVC", fs.text("id"), fs.text("state"))
 	}
 	volume, err := c.GetVolumeByID(ctx, fs.text("volumeid"))
 	if err != nil {
@@ -287,9 +497,20 @@ func sharedDataName(clusterID, pvcID string) string {
 func (c *client) createSharedDataVolume(ctx context.Context, req SharedFSRequest, cluster sharedReply) (*SharedFSVolume, error) {
 	svc, err := c.sharedService(ctx, req.ExistingSharedFSID)
 	if err != nil {
+		// Mold deliberately returns the same authorization response for a
+		// missing cluster/source approval and an invalid request signature.
+		for _, code := range []string{"401", "403"} {
+			if strings.Contains(err.Error(), "CloudStack API error "+code+" (") {
+				return nil, fmt.Errorf("the Mold server: %s: check cluster/SharedFS pair in kubernetes.csi.sharedfs.approved.sources, network and CSI credentials", code)
+			}
+		}
+
 		return nil, err
 	}
-	if svc.network != req.NetworkID || svc.fs.text("state") != sharedReady {
+	if svc.network != req.NetworkID {
+		return nil, errors.New("existing SharedFS network differs from the requested Kubernetes network")
+	}
+	if svc.fs.text("state") != sharedReady {
 		return nil, errors.New("the existing SharedFS is not ready in the requested network")
 	}
 	name := sharedDataName(cluster.text("id"), req.Name)
@@ -351,7 +572,8 @@ func (c *client) referencedSharedService(ctx context.Context, ref SharedFSRefere
 		if err != nil {
 			return nil, err
 		}
-		if backing.Name != sharedDataName(cluster.text("id"), ref.PVCID) {
+		svc.ownedDataName = sharedDataName(cluster.text("id"), ref.PVCID)
+		if backing.Name != svc.ownedDataName {
 			return nil, errors.New("the SharedFS DATA does not belong to this PVC")
 		}
 	}
@@ -363,11 +585,12 @@ func (c *client) referencedSharedService(ctx context.Context, ref SharedFSRefere
 }
 
 type sharedService struct {
-	dataID, mode string
-	fs, instance sharedReply
-	ip           string
-	protocol     string
-	network      string
+	vmState                     string
+	dataID, mode, ownedDataName string
+	fs, instance                sharedReply
+	ip                          string
+	protocol                    string
+	network                     string
 }
 
 func (c *client) sharedService(ctx context.Context, id string) (*sharedService, error) {
@@ -403,7 +626,7 @@ func (c *client) sharedService(ctx context.Context, id string) (*sharedService, 
 	protocol := parts[len(parts)-1]
 
 	return &sharedService{
-		fs: fs, instance: instance, ip: nics[0].text("ipaddress"),
+		fs: fs, instance: instance, ip: nics[0].text("ipaddress"), vmState: vm.text("state"),
 		protocol: protocol, network: nics[0].text("networkid"),
 	}, nil
 }
@@ -422,7 +645,12 @@ func (c *client) sharedNode(ctx context.Context, nodeID, network string) (string
 		return "", err
 	}
 
-	return nic.text("ipaddress"), nil
+	address, err := netip.ParseAddr(nic.text("ipaddress"))
+	if err != nil || !address.Is4() || !address.IsGlobalUnicast() {
+		return "", errors.New("SharedFS worker IPv4 address unavailable; verify its network before changing ACLs")
+	}
+
+	return address.String(), nil
 }
 
 func (c *client) ensureSharedProtocol(ctx context.Context, svc *sharedService) error {
@@ -435,12 +663,18 @@ func (c *client) ensureSharedProtocol(ctx context.Context, svc *sharedService) e
 	if err != nil {
 		return err
 	}
+	enabled := false
 	for _, listen := range list {
-		if listen.text("protocol") == protocol && listen.text("enabled") == "true" {
-			if svc.protocol != SharedFSSMB || listen.text("listenip") == svc.ip {
-				return nil
-			}
+		if listen.text("protocol") != protocol || listen.text("enabled") != "true" {
+			continue
 		}
+		enabled = true
+		if svc.protocol != SharedFSSMB || smbServes(listen, svc.ip) {
+			return nil
+		}
+	}
+	if enabled {
+		return fmt.Errorf("SharedFS %s: verify SMB listener and service IP on port 445 in Mold before retry; existing listeners unchanged", svc.fs.text("id"))
 	}
 	if svc.protocol == SharedFSNVMeOF {
 		api := "prepareStorageServiceNvmeOfVm"
@@ -448,7 +682,7 @@ func (c *client) ensureSharedProtocol(ctx context.Context, svc *sharedService) e
 			return err
 		}
 	}
-	api := "enableStorageServiceProtocol"
+	api := sharedEnableProtocol
 	params := sharedArgs{"instanceid": instance, "protocol": protocol}
 	intent := sharedArgs{"api": api, "protocol": protocol}
 	switch svc.protocol {
@@ -479,4 +713,27 @@ func (c *client) sharedClients(ctx context.Context, svc *sharedService) (string,
 	sort.Strings(ips)
 
 	return strings.Join(ips, ","), nil
+}
+
+// A wildcard configuration alone does not prove that the requested NIC is served.
+func smbServes(listener sharedReply, ip string) bool {
+	if ip == "" || listener.text("port") != "445" || listener.text("identitystatus") != "CONSISTENT" {
+		return false
+	}
+	switch listener.text("runtimestate") {
+	case sharedPreflightReady:
+	case "COVERED":
+		if listener.text("coveredbyid") == "" {
+			return false
+		}
+	default:
+		return false
+	}
+	for _, ep := range listener.rows("effectiveendpoints") {
+		if ep.text("ipaddress") == ip && ep.text("port") == "445" {
+			return true
+		}
+	}
+
+	return false
 }
