@@ -327,8 +327,16 @@ func (c *client) PublishSharedFS(ctx context.Context, ref SharedFSReference, nod
 }
 
 func verifyPublishedShare(svc *sharedService, resource sharedReply) error {
-	if resource.text("state") != sharedReady || resource.text("pathstatus") != "VERIFIED" {
-		return fmt.Errorf("SharedFS %s share %s awaits Ready state and VERIFIED DATA path in Mold; check configuration history before retrying the same PVC", svc.protocol, resource.text("id"))
+	// Mold's default NFS layout has no separate directory bind. In that
+	// layout only, require both the exact device and the canonical export.
+	legacyNFS := svc.protocol == SharedFSNFS && resource.text("pathstatus") == "LEGACY" &&
+		resource.text("mappingstatus") == "EXACT" && resource.text("runtimedevicepath") != "" &&
+		svc.dataID != "" && resource.text("volumeuuid") == svc.dataID &&
+		resource.text("volumemountpath") == "/srv/ablestack-storage/volumes/"+svc.dataID &&
+		resource.text("path") == "/export/"+svc.shareName() &&
+		resource.text("relativepath") == "export/"+svc.shareName()
+	if resource.text("state") != sharedReady || (resource.text("pathstatus") != "VERIFIED" && !legacyNFS) {
+		return fmt.Errorf("SharedFS %s share %s awaits Ready and DATA validation (path %s, mapping %s); check configuration history before retrying the same PVC", svc.protocol, resource.text("id"), resource.text("pathstatus"), resource.text("mappingstatus"))
 	}
 
 	return nil
