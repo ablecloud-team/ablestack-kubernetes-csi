@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      release_tag:
+        description: Annotated release tag on main (required for publish)
+        type: string
       publish:
         description: Build a digest-locked image and release bundle in this repository GHCR
         type: boolean
@@ -17,9 +20,26 @@ concurrency:
   cancel-in-progress: false
 jobs:
   test:
+    outputs:
+      source: ${{ steps.source.outputs.sha }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.publish && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
+          fetch-depth: 0
+      - id: source
+        env:
+          PUBLISH: ${{ inputs.publish }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [[ "$PUBLISH" == true ]]; then
+            [[ "$GITHUB_REF" == refs/heads/main && "$RELEASE_TAG" =~ ^v[0-9]+[.][0-9]+([.][0-9]+)?$ ]] || exit 1
+            test "$(git cat-file -t "refs/tags/$RELEASE_TAG")" = tag
+            test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$(git rev-parse HEAD)"
+            git merge-base --is-ancestor HEAD "$GITHUB_SHA"
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -44,37 +64,42 @@ jobs:
       - run: make test-sanity
       - name: Build from the annotated release tag or development revision
         env:
-          PUBLISH: ${{ inputs.publish }}
+          VERSION: ${{ inputs.publish && inputs.release_tag || '' }}
         run: |
-          if [[ "$PUBLISH" == true ]]; then
-            [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" =~ ^v[0-9]+[.][0-9]+([.][0-9]+)?$ ]] || exit 1
-            git fetch origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME" --no-tags
-            test "$(git cat-file -t "refs/tags/$GITHUB_REF_NAME")" = tag
-            test "$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{commit}")" = "$GITHUB_SHA"
-            test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-            make build REV="$GITHUB_REF_NAME"
+          if [[ -n "$VERSION" ]]; then
+            make build REV="$VERSION"
           else
             make build
           fi
       - uses: actions/upload-artifact@v4
         with:
-          name: csi-linux-amd64-${{ github.sha }}
+          name: csi-linux-amd64-${{ steps.source.outputs.sha }}
           path: bin/
   image:
-    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'tag'
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
     needs: test
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      SOURCE_SHA: ${{ needs.test.outputs.source }}
     permissions:
       contents: read
       packages: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.release_tag }}
+          fetch-depth: 0
+      - name: Verify source before publishing
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git cat-file -t "refs/tags/$RELEASE_TAG")" = tag
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
       - uses: actions/download-artifact@v4
         with:
-          name: csi-linux-amd64-${{ github.sha }}
+          name: csi-linux-amd64-${{ needs.test.outputs.source }}
           path: bin
       - run: chmod +x bin/*
       - name: Prepare offline image export
@@ -91,7 +116,7 @@ jobs:
         run: |
           set -euo pipefail
           token=$(curl -fsSu "$GITHUB_ACTOR:$GH_TOKEN" "https://ghcr.io/token?service=ghcr.io&scope=repository:$GITHUB_REPOSITORY:pull" | jq -er .token)
-          status=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' "https://ghcr.io/v2/$GITHUB_REPOSITORY/manifests/$GITHUB_REF_NAME")
+          status=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' "https://ghcr.io/v2/$GITHUB_REPOSITORY/manifests/$RELEASE_TAG")
           test "$status" = 404 || { echo "Registry returned $status, refusing to publish"; exit 1; }
       - uses: docker/build-push-action@v6
         id: driver
@@ -102,15 +127,14 @@ jobs:
           target: release
           outputs: type=image,push=true,oci-mediatypes=true
           provenance: false
-          tags: ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+          tags: ghcr.io/${{ github.repository }}:${{ inputs.release_tag }}
           labels: |
-            org.opencontainers.image.version=${{ github.ref_name }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ inputs.release_tag }}
+            org.opencontainers.image.revision=${{ needs.test.outputs.source }}
             io.ablestack.api-signature=HMAC-SHA256
       - name: Verify image and package immutable release bundle
         env:
           IMAGE: ghcr.io/${{ github.repository }}@${{ steps.driver.outputs.digest }}
-          SOURCE_SHA: ${{ github.sha }}
           RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -125,15 +149,15 @@ jobs:
           ! grep -E 'mold-test|github.com/(apache/cloudstack-go|dhslove/ablestack-mold-go)' release/image-driver-buildinfo.txt
           python3 -c 'import json, os; v=json.load(open("release/image-version.json")); assert os.environ["SOURCE_SHA"] in json.dumps(v)'
           cmp bin/cloudstack-csi-driver release/image-driver-linux-amd64
-          tagged="ghcr.io/$GITHUB_REPOSITORY:$GITHUB_REF_NAME"
+          tagged="ghcr.io/$GITHUB_REPOSITORY:$RELEASE_TAG"
           docker tag "$IMAGE" "$tagged"
-          docker image inspect "$tagged" | jq -e '.[0].Config.Labels | .["org.opencontainers.image.version"] == env.GITHUB_REF_NAME and .["org.opencontainers.image.revision"] == env.GITHUB_SHA'
+          docker image inspect "$tagged" | jq -e '.[0].Config.Labels | .["org.opencontainers.image.version"] == env.RELEASE_TAG and .["org.opencontainers.image.revision"] == env.SOURCE_SHA'
           skopeo copy --authfile "$HOME/.docker/config.json" --preserve-digests "docker://$IMAGE" "oci-archive:release/image-amd64.oci.tar:$tagged"
           docker save "$tagged" | gzip -n > release/image-amd64.tar.gz
-          python3 scripts/release_bundle.py --version "$GITHUB_REF_NAME" --output release --image "$IMAGE" --source "$SOURCE_SHA" --repository "$GITHUB_REPOSITORY" --run-url "$RUN_URL"
+          python3 scripts/release_bundle.py --version "$RELEASE_TAG" --output release --image "$IMAGE" --source "$SOURCE_SHA" --repository "$GITHUB_REPOSITORY" --run-url "$RUN_URL"
           (cd release && sha256sum --check SHA256SUMS)
           echo "Driver digest $IMAGE" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
-          name: csi-release-amd64-${{ github.sha }}
+          name: csi-release-amd64-${{ needs.test.outputs.source }}
           path: release/
