@@ -27,7 +27,8 @@
     "1.34",
     "1.35",
     "1.36",
-    "1.37"
+    "1.37",
+    "1.38"
   ],
   "sourceRepository": "dhslove/ablestack-kubernetes-csi",
   "buildRun": "https://github.com/dhslove/ablestack-kubernetes-csi/actions/runs/37657268622"

@@ -60,6 +60,7 @@ jobs:
           ! grep -E 'github.com/(apache/cloudstack-go|cloudstack/cloudstack-csi-driver|dhslove/ablestack-mold-go)|mold-test' go-modules.txt
           test "$(go list -m -f '{{.Version}}' github.com/ablecloud-team/ablestack-mold-go/v2)" = v2.19.2-mold.1
           test -z "$(go list -m -f '{{if .Replace}}{{.Replace.Path}}{{end}}' github.com/ablecloud-team/ablestack-mold-go/v2)"
+      - run: python3 -m unittest discover -s scripts -p test_iso_profile.py
       - run: go test -race ./...
       - run: make test-sanity
       - name: Build from the annotated release tag or development revision

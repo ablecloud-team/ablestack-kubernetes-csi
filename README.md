@@ -87,3 +87,7 @@ Snapshot 조회 경로는 API의 `virtualsize`와 생성 시각을 유지합니�
 The Mold KVM profile selects a block device only when its udev serial exactly matches the requested volume UUID or CloudStack's 20-character KVM serial. A readable disk, mount state, or a serial substring does not establish identity. This applies to direct devices and by-id links, including when a previous PVC's asynchronous detach is still pending.
 
 A staging path occupied by a different or unknown device returns `FailedPrecondition`. The driver does not format over or force-unmount that path. Delete the owning Pod normally, allow kubelet's NodeUnpublish/NodeUnstage and the CSI attachment controller to finish, then retry the workload. Retain PVs and their Mold volumes remain intact. Verify the original file checksum after reattachment; Pod Ready alone does not prove data recovery. Current storage qualification targets Mold KVM with GFS2 Primary; other hypervisor serial formats require separate qualification.
+
+### Kubernetes 1.38 ISO 시험 프로필
+
+[1.38 전용 프로필](deploy/profiles/v1.0-k8s138-amd64/profile.json)은 [v1.0 배포 파일](https://github.com/ablecloud-team/ablestack-kubernetes-csi/releases/tag/v1.0)의 이미지 8개와 매니페스트·CRD를 그대로 사용합니다. ISO에서 이 프로필의 커밋과 체크섬을 별도로 고정합니다. 원본 v1.0에는 1.38이 선언되어 있지 않습니다. 이 프로필은 신규 설치 시험 후보이며 운영 검증 결과는 [ISO #7](https://github.com/ablecloud-team/ablestack-kubernetes-iso/issues/7)에 기록합니다.
