@@ -22,6 +22,7 @@ package driver
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -429,7 +430,92 @@ func ensureSharedDetachSafe(s sharedSession) error {
 	return nil
 }
 
-func detachSharedDevice(ctx context.Context, s sharedSession) error {
+// The node Pod owns an in-memory discovery database. A replacement Pod may
+// inherit kernel sessions but no userspace records. Never log out by portal.
+func kernelSession(s sharedSession) (string, error) {
+	entries, err := os.ReadDir("/sys/class/iscsi_session")
+	if err != nil {
+		return "", errors.New("cannot inspect iSCSI sessions")
+	}
+	var found string
+	for _, entry := range entries {
+		name := entry.Name()
+		sid := strings.TrimPrefix(name, "session")
+		if _, err := strconv.ParseUint(sid, 10, 32); err != nil || name == sid {
+			continue
+		}
+		path := filepath.Join("/sys/class/iscsi_session", name)
+		if readTrimmed(filepath.Join(path, "targetname")) != s.Target {
+			continue
+		}
+		conns, err := filepath.Glob("/sys/class/iscsi_connection/connection" + sid + ":*")
+		if err != nil || len(conns) != 1 {
+			return "", errors.New("ambiguous iSCSI connection")
+		}
+		if readTrimmed(filepath.Join(conns[0], "persistent_address")) != s.Server || readTrimmed(filepath.Join(conns[0], "persistent_port")) != strconv.Itoa(s.Port) {
+			return "", errors.New("iSCSI portal changed")
+		}
+		if found != "" {
+			return "", errors.New("multiple matching iSCSI sessions")
+		}
+		found = sid
+	}
+	return found, nil
+}
+
+func recoverISCSIControl(ctx context.Context, s sharedSession, initiator string) error {
+	sid, err := kernelSession(s)
+	if err != nil || sid == "" {
+		return err
+	}
+	if !sharedTargetName.MatchString(initiator) || !strings.HasPrefix(initiator, "iqn.2026-01.com.ablecloud:cks.") {
+		return errors.New("cannot verify local iSCSI initiator")
+	}
+	sessionDir := "/sys/class/iscsi_session/session" + sid
+	if actual := readTrimmed(sessionDir + "/initiatorname"); actual != "" && actual != initiator {
+		return errors.New("local initiator differs")
+	}
+	device, err := findSharedDevice(s)
+	if err != nil {
+		return errors.New("cannot verify session device")
+	}
+	resolved, err := filepath.EvalSymlinks(filepath.Join("/sys/class/block", filepath.Base(device)))
+	if err != nil || !strings.Contains(resolved, "/session"+sid+"/") {
+		return errors.New("session and LUN disagree")
+	}
+	units, _ := filepath.Glob(sessionDir + "/device/target*/*:*:*:*/block/*")
+	if len(units) != 1 || filepath.Base(units[0]) != filepath.Base(device) {
+		return errors.New("iSCSI session has unverified units")
+	}
+	const config = "/etc/iscsi/iscsid.conf"
+	const identity = "/etc/iscsi/initiatorname.iscsi"
+	if _, err := os.Stat(identity); os.IsNotExist(err) {
+		if atomicSharedFile(identity, []byte("InitiatorName="+initiator+"\n")) != nil {
+			return errors.New("cannot restore initiator")
+		}
+	}
+	if readTrimmed(identity) != "InitiatorName="+initiator {
+		return errors.New("initiator ownership mismatch")
+	}
+	if _, err := os.Stat(config); os.IsNotExist(err) {
+		if atomicSharedFile(config, nil) != nil {
+			return errors.New("cannot restore iSCSI configuration")
+		}
+	}
+	_ = exec.CommandContext(ctx, "iscsid", "-c", config, "-i", identity).Run()
+	if current, err := kernelSession(s); err != nil || current != sid {
+		return errors.New("session changed during recovery")
+	}
+	if err := ensureSharedDetachSafe(s); err != nil {
+		return err
+	}
+	if err := exec.CommandContext(ctx, "iscsiadm", "-m", "session", "-r", sid, "--logout").Run(); err != nil {
+		return fmt.Errorf("verified session logout: %w", err)
+	}
+	return nil
+}
+
+func detachSharedDevice(ctx context.Context, s sharedSession, initiator string) error {
 	if err := verifySharedDeviceSession(s); err != nil {
 		return err
 	}
@@ -442,14 +528,26 @@ func detachSharedDevice(ctx context.Context, s sharedSession) error {
 	}
 	if s.Protocol == cloud.SharedFSISCSI {
 		args := []string{"-m", "node", "-I", "mold-sharedfs", "-T", s.Target, "-p", s.portal()}
+		if exec.CommandContext(ctx, "iscsiadm", args...).Run() != nil {
+			if err := recoverISCSIControl(ctx, s, initiator); err != nil {
+				return err
+			}
+			if sid, err := kernelSession(s); err != nil || sid != "" {
+				return errors.New("waiting for session removal")
+			}
+			return nil
+		}
 		logoutErr := exec.CommandContext(ctx, "iscsiadm", append(append([]string{}, args...), "--logout")...).Run() // #nosec G204 -- port, address and target name are validated before invocation.
 		var exitErr *exec.ExitError
 		if logoutErr != nil && (!errors.As(logoutErr, &exitErr) || exitErr.ExitCode() != 21) {
-			return logoutErr
+			return fmt.Errorf("node logout: %w", logoutErr)
+		}
+		if sid, err := kernelSession(s); err != nil || sid != "" {
+			return errors.New("waiting for kernel session removal")
 		}
 		deleteErr := exec.CommandContext(ctx, "iscsiadm", append(args, "--op", "delete")...).Run() // #nosec G204 -- port, address and target name are validated before invocation.
 		if deleteErr != nil && (!errors.As(deleteErr, &exitErr) || exitErr.ExitCode() != 21) {
-			return deleteErr
+			return fmt.Errorf("node record cleanup: %w", deleteErr)
 		}
 
 		return nil

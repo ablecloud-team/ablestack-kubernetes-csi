@@ -325,8 +325,14 @@ func (ns *nodeServer) unstageSharedVolume(ctx context.Context, req *csi.NodeUnst
 	if err != nil {
 		return nil, status.Error(codes.FailedPrecondition, "SharedFS session metadata is invalid")
 	}
-	if err := detachSharedDevice(ctx, session); err != nil {
-		return nil, status.Errorf(codes.Unavailable, "Unable to end SharedFS %s session", session.Protocol)
+	var initiator string
+	if session.Protocol == cloud.SharedFSISCSI {
+		if vm, e := ns.connector.GetNodeInfo(ctx, ns.nodeName); e == nil && vm.ID != "" {
+			initiator = "iqn.2026-01.com.ablecloud:cks." + vm.ID
+		}
+	}
+	if err := detachSharedDevice(ctx, session, initiator); err != nil {
+		return nil, status.Errorf(codes.Unavailable, "Unable to end SharedFS %s session: %.120s", session.Protocol, err.Error())
 	}
 	if err := os.Remove(sharedSessionPath(target)); err != nil && !os.IsNotExist(err) {
 		return nil, status.Error(codes.Internal, "Unable to remove the SharedFS session record")
