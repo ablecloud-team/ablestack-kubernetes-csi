@@ -107,6 +107,7 @@ func (c *client) sharedResource(ctx context.Context, svc *sharedService) (shared
 		if err == nil && (svc.dataID == "" || (share.text("volumeid") != svc.dataID && share.text("volumeuuid") != svc.dataID)) {
 			return nil, errors.New("SharedFS share name conflicts with a different or unverified DATA volume; check ownership in Mold")
 		}
+
 		return share, err
 	}
 
@@ -207,6 +208,7 @@ func matchesSharedPrincipal(row sharedReply, protocol, p string) bool {
 	if actual == "" {
 		actual = row.text("principal")
 	}
+
 	return actual == p || (protocol == SharedFSNFS && actual == p+"/32")
 }
 
@@ -238,6 +240,7 @@ func (c *client) grantSharedAccess(ctx context.Context, svc *sharedService, id, 
 				return fmt.Errorf("%w: SharedFS target %s has a foreign initiator; check ownership in Mold", ErrAlreadyExists, id)
 			}
 		}
+
 		return fmt.Errorf("SharedFS target %s awaiting previous initiator release for %s; check the previous VolumeAttachment and session in Mold", id, p)
 	}
 	params := sharedArgs{api.aclRef: id, api.principalField: p}
@@ -284,7 +287,7 @@ func (c *client) PublishSharedFS(ctx context.Context, ref SharedFSReference, nod
 	}
 	// A deferred NFS export is not published until the first scoped ACL.
 	// Only allow that transition for the same DATA and export identity.
-	deferred := svc.protocol == SharedFSNFS && resource.text("state") == "Allocated" && resource.text("id") != ""
+	deferred := svc.protocol == SharedFSNFS && resource.text("state") == sharedAllocated && resource.text("id") != ""
 	if !deferred && (svc.protocol == SharedFSNFS || svc.protocol == SharedFSSMB) {
 		if err := verifyPublishedShare(svc, resource); err != nil {
 			return nil, err
@@ -391,6 +394,7 @@ func (c *client) UnpublishSharedFS(ctx context.Context, ref SharedFSReference, n
 				return fmt.Errorf("SharedFS access for node %s is still present on %s; waiting for verified removal", nodeID, resource.text("id"))
 			}
 		}
+
 		return nil
 	}
 
@@ -508,6 +512,7 @@ func (c *client) deleteReusedSharedData(ctx context.Context, svc *sharedService)
 	if err := c.DeleteVolume(ctx, svc.dataID); err != nil && !errors.Is(err, ErrNotFound) {
 		return err
 	}
+
 	return c.confirmSharedDataGone(ctx, svc.dataID)
 }
 
@@ -524,6 +529,7 @@ func (c *client) confirmSharedDataGone(ctx context.Context, id string) error {
 	if result.text("count") != "0" || len(result.rows("volume")) != 0 {
 		return fmt.Errorf("SharedFS DATA %s deletion not confirmed; inspect the remaining volume in Mold", id)
 	}
+
 	return nil
 }
 

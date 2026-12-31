@@ -177,12 +177,15 @@ func sharedWWID(device string) string {
 			}
 		}
 	}
+
 	return ""
 }
+
 func (s sharedSession) accepts(device, wwid string) bool {
 	if s.WWID != "" {
 		return wwid == s.WWID
 	}
+
 	return s.Device == "" || s.Device == device
 }
 
@@ -299,6 +302,7 @@ func ensureInitiatorInterface(ctx context.Context, initiator string) error {
 		"-n", "iface.initiatorname", "-v", initiator).Run() != nil {
 		return status.Error(codes.Unavailable, "Unable to set the SharedFS iSCSI initiator identity")
 	}
+
 	return nil
 }
 
@@ -391,6 +395,27 @@ func connectSharedNVMe(ctx context.Context, s sharedSession, initiator, nodeID s
 	return nil
 }
 
+func ensureSingleNamespace(s sharedSession, device string) error {
+	paths, err := filepath.Glob("/sys/class/block/nvme*n*")
+	if err != nil {
+		return err
+	}
+	for _, path := range paths {
+		if !nvmeNamespaceName.MatchString(filepath.Base(path)) {
+			continue
+		}
+		parent, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return err
+		}
+		if readTrimmed(filepath.Join(filepath.Dir(parent), "subsysnqn")) == s.Target && "/dev/"+filepath.Base(path) != device {
+			return errors.New("NVMe subsystem has additional namespaces")
+		}
+	}
+
+	return nil
+}
+
 // Never log out an entire target when another LUN, namespace or mount still uses it.
 func ensureSharedDetachSafe(s sharedSession) error {
 	device, err := findSharedDevice(s)
@@ -402,23 +427,8 @@ func ensureSharedDetachSafe(s sharedSession) error {
 		if err != nil || len(paths) > 1 || (len(paths) > 0 && device == "") {
 			return errors.New("iSCSI session is shared or ambiguous")
 		}
-	} else {
-		paths, err := filepath.Glob("/sys/class/block/nvme*n*")
-		if err != nil {
-			return err
-		}
-		for _, path := range paths {
-			if !nvmeNamespaceName.MatchString(filepath.Base(path)) {
-				continue
-			}
-			parent, err := filepath.EvalSymlinks(path)
-			if err != nil {
-				return err
-			}
-			if readTrimmed(filepath.Join(filepath.Dir(parent), "subsysnqn")) == s.Target && "/dev/"+filepath.Base(path) != device {
-				return errors.New("NVMe subsystem has additional namespaces")
-			}
-		}
+	} else if err := ensureSingleNamespace(s, device); err != nil {
+		return err
 	}
 	if device == "" {
 		return nil
@@ -442,6 +452,7 @@ func ensureSharedDetachSafe(s sharedSession) error {
 			return errors.New("SharedFS device is mounted")
 		}
 	}
+
 	return nil
 }
 
@@ -475,6 +486,7 @@ func kernelSession(s sharedSession) (string, error) {
 		}
 		found = sid
 	}
+
 	return found, nil
 }
 
@@ -530,6 +542,7 @@ func recoverISCSIControl(ctx context.Context, s sharedSession, initiator string)
 	if err := exec.CommandContext(ctx, "iscsiadm", "-m", "session", "-r", sid, "--logout").Run(); err != nil {
 		return fmt.Errorf("verified session logout: %w", err)
 	}
+
 	return nil
 }
 
@@ -545,30 +558,7 @@ func detachSharedDevice(ctx context.Context, s sharedSession, initiator string) 
 		return err
 	}
 	if s.Protocol == cloud.SharedFSISCSI {
-		args := []string{"-m", "node", "-I", "mold-sharedfs", "-T", s.Target, "-p", s.portal()}
-		if exec.CommandContext(ctx, "iscsiadm", args...).Run() != nil {
-			if err := recoverISCSIControl(ctx, s, initiator); err != nil {
-				return err
-			}
-			if sid, err := kernelSession(s); err != nil || sid != "" {
-				return errors.New("waiting for session removal")
-			}
-			return nil
-		}
-		logoutErr := exec.CommandContext(ctx, "iscsiadm", append(append([]string{}, args...), "--logout")...).Run() // #nosec G204 -- port, address and target name are validated before invocation.
-		var exitErr *exec.ExitError
-		if logoutErr != nil && (!errors.As(logoutErr, &exitErr) || exitErr.ExitCode() != 21) {
-			return fmt.Errorf("node logout: %w", logoutErr)
-		}
-		if sid, err := kernelSession(s); err != nil || sid != "" {
-			return errors.New("waiting for kernel session removal")
-		}
-		deleteErr := exec.CommandContext(ctx, "iscsiadm", append(args, "--op", "delete")...).Run() // #nosec G204 -- port, address and target name are validated before invocation.
-		if deleteErr != nil && (!errors.As(deleteErr, &exitErr) || exitErr.ExitCode() != 21) {
-			return fmt.Errorf("node record cleanup: %w", deleteErr)
-		}
-
-		return nil
+		return detachSharedISCSI(ctx, s, initiator)
 	}
 	controllers, err := os.ReadDir("/sys/class/nvme")
 	if os.IsNotExist(err) {
@@ -590,6 +580,33 @@ func detachSharedDevice(ctx context.Context, s sharedSession, initiator string) 
 			return err
 		} // #nosec G204 -- validated kernel controller name.
 	}
-	return nil
 
+	return nil
+}
+
+func detachSharedISCSI(ctx context.Context, s sharedSession, initiator string) error {
+	args := []string{"-m", "node", "-I", "mold-sharedfs", "-T", s.Target, "-p", s.portal()}
+	if exec.CommandContext(ctx, "iscsiadm", args...).Run() != nil {
+		if err := recoverISCSIControl(ctx, s, initiator); err != nil {
+			return err
+		}
+		if sid, err := kernelSession(s); err != nil || sid != "" {
+			return errors.New("waiting for session removal")
+		}
+		return nil
+	}
+	logoutErr := exec.CommandContext(ctx, "iscsiadm", append(append([]string{}, args...), "--logout")...).Run() // #nosec G204 -- port, address and target name are validated before invocation.
+	var exitErr *exec.ExitError
+	if logoutErr != nil && (!errors.As(logoutErr, &exitErr) || exitErr.ExitCode() != 21) {
+		return fmt.Errorf("node logout: %w", logoutErr)
+	}
+	if sid, err := kernelSession(s); err != nil || sid != "" {
+		return errors.New("waiting for kernel session removal")
+	}
+	deleteErr := exec.CommandContext(ctx, "iscsiadm", append(args, "--op", "delete")...).Run() // #nosec G204 -- port, address and target name are validated before invocation.
+	if deleteErr != nil && (!errors.As(deleteErr, &exitErr) || exitErr.ExitCode() != 21) {
+		return fmt.Errorf("node record cleanup: %w", deleteErr)
+	}
+
+	return nil
 }

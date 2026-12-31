@@ -95,9 +95,14 @@ func inspectSMB(ctx context.Context, path, source string) (bool, error) {
 	}
 	probe, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if exec.CommandContext(probe, "stat", "-f", filepath.Clean(path)).Run() != nil {
+	if !filepath.IsAbs(path) {
+		return false, status.Error(codes.InvalidArgument, "absolute SMB mount path required")
+	}
+	cmd := exec.CommandContext(probe, "stat", "-f", "--", filepath.Clean(path)) // #nosec G204 -- absolute path after end-of-options, without a shell.
+	if cmd.Run() != nil {
 		return true, status.Error(codes.Unavailable, "SMB mount not responding; check Mold sessions, drain consumers and recreate Pod with same PVC if needed")
 	}
+
 	return true, nil
 }
 

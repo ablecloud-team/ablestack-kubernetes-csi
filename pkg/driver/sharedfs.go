@@ -277,6 +277,7 @@ func (cs *controllerServer) releaseSharedVolume(ctx context.Context, handle, nod
 		if err != nil {
 			return sharedStatus(err)
 		}
+
 		return deleteSharedCredentials(ctx, handle)
 	} else {
 		if _, err := uuid.ParseUUID(node); err != nil {
@@ -315,6 +316,7 @@ func (q *sharedWriterQueue) acquire(ctx context.Context, id string) (func(), err
 	}
 	if w.refs >= 64 {
 		q.mu.Unlock()
+
 		return nil, status.Error(codes.ResourceExhausted, "SharedFS writer queue is full")
 	}
 	w.refs++
@@ -334,11 +336,14 @@ func (q *sharedWriterQueue) acquire(ctx context.Context, id string) (func(), err
 		release := func() { <-w.token; drop() }
 		if wait.Err() != nil {
 			release()
+
 			return nil, status.FromContextError(wait.Err()).Err()
 		}
+
 		return release, nil
 	case <-wait.Done():
 		drop()
+
 		return nil, status.FromContextError(wait.Err()).Err()
 	}
 }

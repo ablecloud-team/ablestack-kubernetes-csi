@@ -42,7 +42,7 @@ func TestSharedFSActivationReusesBackingData(t *testing.T) {
 		}
 		switch api {
 		case "listSharedFileSystems":
-			row("sharedfilesystem", map[string]interface{}{"id": "fs", "name": "existing-share", "volumeid": "data", "virtualmachineid": "storage-vm"})
+			row("sharedfilesystem", map[string]interface{}{"id": "fs", "state": sharedReady, "name": "existing-share", "volumeid": "data", "virtualmachineid": "storage-vm"})
 		case "listStorageServiceInstances":
 			row("storageserviceinstance", map[string]interface{}{"id": "instance", "virtualmachineid": "storage-vm"})
 		case "listVirtualMachines":
@@ -50,7 +50,7 @@ func TestSharedFSActivationReusesBackingData(t *testing.T) {
 			if r.FormValue("id") == "worker" {
 				ip = "10.0.0.10"
 			}
-			row("virtualmachine", map[string]interface{}{"id": r.FormValue("id"), "nic": []map[string]interface{}{{"networkid": "net", "ipaddress": ip}}})
+			row("virtualmachine", map[string]interface{}{"id": r.FormValue("id"), "state": "Running", "nic": []map[string]interface{}{{"networkid": "net", "ipaddress": ip}}})
 		case sharedListVolumes:
 			row("volume", map[string]interface{}{"id": "data", "virtualmachineid": "storage-vm"})
 		case "listStorageServiceProtocols":
@@ -58,12 +58,12 @@ func TestSharedFSActivationReusesBackingData(t *testing.T) {
 				row("storageserviceprotocol", map[string]interface{}{"protocol": "NFS", "enabled": true})
 			}
 		case "preflightStorageServiceConfiguration":
-			response["configurationpreflight"] = map[string]interface{}{"status": "READY", "revision": 1}
-		case "enableStorageServiceProtocol":
+			response["configurationpreflight"] = map[string]interface{}{"status": sharedPreflightReady, "revision": 1}
+		case sharedEnableProtocol:
 			enabled = true
 		case "listStorageNfsExports":
 			if created {
-				state, path := "Allocated", ""
+				state, path := sharedAllocated, ""
 				if acl {
 					state, path = sharedReady, "VERIFIED"
 				}
@@ -182,7 +182,12 @@ func TestSharedFSReuseDeletesDataThroughBackingVolumeDetach(t *testing.T) {
 			if attached.Load() {
 				vm = "storage-vm"
 			}
-			result["volume"] = []map[string]string{{"id": dataID, "virtualmachineid": vm}}
+			if deleted.Load() {
+				result["count"] = 0
+
+				break
+			}
+			result["volume"] = []map[string]string{{"id": dataID, "name": "pvc-owned-data", "virtualmachineid": vm}}
 			result["count"] = 1
 		case "detachStorageServiceBackingVolume":
 			if r.FormValue("instanceid") != "instance" || r.FormValue("volumeid") != dataID {
@@ -211,7 +216,7 @@ func TestSharedFSReuseDeletesDataThroughBackingVolumeDetach(t *testing.T) {
 		t.Fatal("the cloud connector must support SharedFS")
 	}
 	instance := sharedReply{"id": json.RawMessage(`"instance"`)}
-	service := &sharedService{instance: instance, dataID: dataID}
+	service := &sharedService{instance: instance, dataID: dataID, ownedDataName: "pvc-owned-data", fs: sharedReply{"virtualmachineid": json.RawMessage(`"storage-vm"`)}}
 
 	if err := conn.deleteReusedSharedData(context.Background(), service); err == nil || deleted.Load() {
 		t.Fatalf("expected attached DATA to be preserved, got deleted=%t, err=%v", deleted.Load(), err)
@@ -236,7 +241,7 @@ func TestSharedFSNVMeCreatesHostACLWithoutCHAP(t *testing.T) {
 				result["storagenvmeofhostacl"] = []map[string]string{{"hostnqn": host}}
 			}
 		case "preflightStorageServiceConfiguration":
-			result["configurationpreflight"] = map[string]interface{}{"status": "READY", "revision": 1}
+			result["configurationpreflight"] = map[string]interface{}{"status": sharedPreflightReady, "revision": 1}
 		case "createStorageNvmeOfHostAcl":
 			if r.FormValue("subsystemid") != "subsystem" || r.FormValue("hostnqn") != host {
 				t.Error("the ACL must target the requested Host NQN and subsystem")
@@ -273,15 +278,26 @@ func TestSharedFSNVMeCreatesHostACLWithoutCHAP(t *testing.T) {
 
 func TestSharedStartRetryRequiresMatchingReceipt(t *testing.T) {
 	name := sharedName("cluster", "claim", "nfs")
-	text := func(v string) json.RawMessage { b, _ := json.Marshal(v); return b }
-	fs := sharedReply{"id": text("fs"), "name": text(name), "creationrequestid": text(requestUUID(name)),
+	text := func(v string) json.RawMessage {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return b
+	}
+	fs := sharedReply{
+		"id": text("fs"), "name": text(name), "creationrequestid": text(requestUUID(name)),
 		"state": text("Error"), "creationstage": text("START_RETRY"), "backingmode": text("NEW"),
-		"virtualmachineid": text("vm"), "vmstate": text("Stopped")}
+		"virtualmachineid": text("vm"), "vmstate": text("Stopped"),
+	}
 	if !retrySharedStart(fs, name) {
 		t.Fatal("expected original stopped VM to be eligible")
 	}
-	for k, v := range map[string]string{"name": "other", "creationrequestid": "other", "creationstage": "CANCELLED", "backingmode": "EXISTING",
-		"vmstate": "Running", "state": "Ready", "virtualmachineid": "", "id": ""} {
+	for k, v := range map[string]string{
+		"name": "other", "creationrequestid": "other", "creationstage": sharedStageCanceled, "backingmode": "EXISTING",
+		"vmstate": "Running", "state": "Ready", "virtualmachineid": "", "id": "",
+	} {
 		old := fs[k]
 		fs[k] = text(v)
 		if retrySharedStart(fs, name) {
@@ -293,15 +309,24 @@ func TestSharedStartRetryRequiresMatchingReceipt(t *testing.T) {
 
 func TestLegacyNFSRequiresCanonicalMappedExport(t *testing.T) {
 	svc := &sharedService{protocol: SharedFSNFS, dataID: "data"}
-	text := func(v string) json.RawMessage { b, _ := json.Marshal(v); return b }
-	row := sharedReply{"state": text(sharedReady), "pathstatus": text("LEGACY"),
+	text := func(v string) json.RawMessage {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return b
+	}
+	row := sharedReply{
+		"state": text(sharedReady), "pathstatus": text("LEGACY"),
 		"mappingstatus": text("EXACT"), "runtimedevicepath": text("/dev/sdb"),
 		"volumeuuid": text("data"), "volumemountpath": text("/srv/ablestack-storage/volumes/data"),
-		"path": text("/export/pvc"), "relativepath": text("export/pvc")}
+		"path": text("/export/pvc"), "relativepath": text("export/pvc"),
+	}
 	if err := verifyPublishedShare(svc, row); err != nil {
 		t.Fatal(err)
 	}
-	for k, v := range map[string]string{"state": "Allocated", "pathstatus": "UNAVAILABLE", "mappingstatus": "AMBIGUOUS", "runtimedevicepath": "", "volumeuuid": "other", "volumemountpath": "/tmp", "path": "/export/other", "relativepath": "export/other"} {
+	for k, v := range map[string]string{"state": sharedAllocated, "pathstatus": "UNAVAILABLE", "mappingstatus": "AMBIGUOUS", "runtimedevicepath": "", "volumeuuid": "other", "volumemountpath": "/tmp", "path": "/export/other", "relativepath": "export/other"} {
 		old := row[k]
 		row[k] = text(v)
 		if verifyPublishedShare(svc, row) == nil {
