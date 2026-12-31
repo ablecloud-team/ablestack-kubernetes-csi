@@ -288,6 +288,20 @@ func connectSharedDevice(ctx context.Context, s sharedSession, initiator, nodeID
 	}
 }
 
+func ensureInitiatorInterface(ctx context.Context, initiator string) error {
+	const iface = "mold-sharedfs"
+	if exec.CommandContext(ctx, "iscsiadm", "-m", "iface", "-I", iface).Run() != nil {
+		if exec.CommandContext(ctx, "iscsiadm", "-m", "iface", "-I", iface, "--op", "new").Run() != nil {
+			return status.Error(codes.Unavailable, "Unable to create the SharedFS iSCSI initiator interface")
+		}
+	}
+	if exec.CommandContext(ctx, "iscsiadm", "-m", "iface", "-I", iface, "--op", "update",
+		"-n", "iface.initiatorname", "-v", initiator).Run() != nil {
+		return status.Error(codes.Unavailable, "Unable to set the SharedFS iSCSI initiator identity")
+	}
+	return nil
+}
+
 func connectSharedISCSI(ctx context.Context, s sharedSession, initiator string, secrets map[string]string) error {
 	user, password := secrets["username"], secrets["password"]
 	if user == "" || password == "" {
@@ -313,14 +327,8 @@ func connectSharedISCSI(ctx context.Context, s sharedSession, initiator string, 
 		}
 	}
 	_ = exec.CommandContext(ctx, "iscsid", "-c", config, "-i", initiatorConfig).Run()
-	if exec.CommandContext(ctx, "iscsiadm", "-m", "iface", "-I", iface).Run() != nil {
-		if exec.CommandContext(ctx, "iscsiadm", "-m", "iface", "-I", iface, "--op", "new").Run() != nil {
-			return status.Error(codes.Unavailable, "Unable to create the SharedFS iSCSI initiator interface")
-		}
-	}
-	if exec.CommandContext(ctx, "iscsiadm", "-m", "iface", "-I", iface, "--op", "update",
-		"-n", "iface.initiatorname", "-v", initiator).Run() != nil {
-		return status.Error(codes.Unavailable, "Unable to set the SharedFS iSCSI initiator identity")
+	if err := ensureInitiatorInterface(ctx, initiator); err != nil {
+		return err
 	}
 	args := []string{"-m", "node", "-I", iface, "-T", s.Target, "-p", s.portal()}
 	if exec.CommandContext(ctx, "iscsiadm", args...).Run() != nil {
@@ -508,6 +516,9 @@ func recoverISCSIControl(ctx context.Context, s sharedSession, initiator string)
 		if atomicSharedFile(config, nil) != nil {
 			return errors.New("cannot restore iSCSI configuration")
 		}
+	}
+	if err := ensureInitiatorInterface(ctx, initiator); err != nil {
+		return err
 	}
 	_ = exec.CommandContext(ctx, "iscsid", "-c", config, "-i", identity).Run()
 	if current, err := kernelSession(s); err != nil || current != sid {
