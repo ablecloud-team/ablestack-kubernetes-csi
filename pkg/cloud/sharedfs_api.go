@@ -179,6 +179,8 @@ func (c *client) sharedConfigure(ctx context.Context, instance, key, api string,
 	}
 }
 
+var errResumeMountedSMB = errors.New("Mold confirmed interrupted dedicated SMB preparation")
+
 var errSharedPreparationRechecked = errors.New("Mold confirmed non-application after preparation")
 
 var errSharedWriter = errors.New("Mold SharedFS configuration writer active")
@@ -231,6 +233,12 @@ func (c *client) observeSharedWrite(ctx context.Context, instance, request strin
 			if ready {
 				switch code {
 				case "PREPARATION_INTERRUPTED":
+					if intent["api"] == "createStorageSmbShare" && intent["name"] == "pvc" {
+						if op.text("mountedresumeversion") == "1" {
+							return errResumeMountedSMB
+						}
+						return errors.New("Interrupted SMB preparation requires mounted DATA recovery support in Mold; preserve the PVC")
+					}
 					return errSharedPreparationRechecked
 				case "RESOURCE_OBSERVATION_UNAVAILABLE", "PREPARATION_REJECTED":
 					if (intent["api"] == "deleteStorageIscsiAcl" && intent["resourceid"] != nil) ||
@@ -327,6 +335,12 @@ func (c *client) configureOnce(ctx context.Context, instance, key, api string, a
 		}
 		request := args["requestid"].(string)
 		observed := c.observeSharedWrite(ctx, instance, request, intent, observation.Revision, err)
+		if errors.Is(observed, errResumeMountedSMB) && attempt == 0 {
+			// The original public arguments are part of Mold's receipt. The
+			// server checks their digest and only mounts the original DATA.
+			args["requestid"] = requestUUID(request + ":resume-mounted")
+			return c.sharedJob(ctx, api, args)
+		}
 		if !errors.Is(observed, errSharedPreparationRechecked) {
 			return observed
 		}
