@@ -122,12 +122,10 @@ func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 
 	// Check if a volume with that name already exists.
 	vol, err := cs.connector.GetVolumeByName(ctx, name)
-	if err != nil {
-		if !errors.Is(err, cloud.ErrNotFound) {
-			// Error with CloudStack
-			return nil, status.Errorf(codes.Internal, "CloudStack error: %v", err)
-		}
-	} else {
+	if err != nil && !errors.Is(err, cloud.ErrNotFound) {
+		return nil, status.Errorf(codes.Internal, "CloudStack error: %v", err)
+	}
+	if err == nil {
 		// The volume exists. Check if it suits the request.
 		if ok, message := checkVolumeSuitable(vol, diskOfferingID, req.GetCapacityRange(), req.GetAccessibilityRequirements()); !ok {
 			return nil, status.Errorf(codes.AlreadyExists, "Volume %v already exists but does not satisfy request: %s", name, message)
@@ -373,11 +371,10 @@ func (cs *controllerServer) CreateSnapshot(ctx context.Context, req *csi.CreateS
 	if err != nil && !errors.Is(err, cloud.ErrNotFound) {
 		return nil, status.Error(codes.Internal, "Cannot verify existing snapshot receipt")
 	}
-	if err == nil {
-		if snapshot.VolumeID != volumeID {
-			return nil, status.Error(codes.AlreadyExists, "Snapshot name belongs to another source volume")
-		}
-	} else {
+	if err == nil && snapshot.VolumeID != volumeID {
+		return nil, status.Error(codes.AlreadyExists, "Snapshot name belongs to another source volume")
+	}
+	if err != nil {
 		volume, lookupErr := cs.connector.GetVolumeByID(ctx, volumeID)
 		if errors.Is(lookupErr, cloud.ErrNotFound) {
 			return nil, status.Errorf(codes.NotFound, "Volume %s not found", volumeID)

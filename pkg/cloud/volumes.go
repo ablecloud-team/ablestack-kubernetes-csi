@@ -25,10 +25,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/util"
 	"github.com/ablecloud-team/ablestack-mold-go/v2/cloudstack"
 	"k8s.io/klog/v2"
-
-	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/util"
 )
 
 func mapVolume(vol *cloudstack.Volume) *Volume {

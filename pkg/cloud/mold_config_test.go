@@ -30,7 +30,7 @@ import (
 func TestMoldOwnershipV1ProviderConfigIsAcceptedByCsi(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cloud-config")
 	cfg := "[Global]\napi-url = http://fixture.invalid/client/api\napi-key = fixture\nsecret-key = fixture\ncluster-uuid = 11111111-1111-4111-8111-111111111111\n"
-	if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	config, err := ReadConfig(path)

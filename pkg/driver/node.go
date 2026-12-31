@@ -27,14 +27,13 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/cloud"
+	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/mount"
+	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/util"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"k8s.io/klog/v2"
-
-	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/cloud"
-	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/mount"
-	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/util"
 )
 
 const (
@@ -227,6 +226,7 @@ func sameDevicePath(mounted, source string) bool {
 	if err != nil {
 		return false
 	}
+
 	return mountedPath == sourcePath
 }
 

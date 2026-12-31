@@ -25,10 +25,9 @@ import (
 	"context"
 	"errors"
 
-	"github.com/hashicorp/go-uuid"
-
 	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/cloud"
 	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/util"
+	"github.com/hashicorp/go-uuid"
 )
 
 const zoneID = "a1887604-237c-4212-a9cd-94620b7880fa"
@@ -183,7 +182,8 @@ func (f *fakeConnector) CreateSnapshot(_ context.Context, volumeID, name string)
 	if name == "" {
 		return nil, errors.New("invalid snapshot name: empty string")
 	}
-	for _, snap := range f.snapshotsByName[name] {
+	if snaps := f.snapshotsByName[name]; len(snaps) > 0 {
+		snap := snaps[0]
 		if snap.VolumeID == volumeID {
 			// Reuse the existing receipt for an idempotent request.
 			return snap, nil

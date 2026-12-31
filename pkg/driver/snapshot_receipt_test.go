@@ -22,11 +22,12 @@ package driver
 import (
 	"context"
 	"errors"
+	"testing"
+
 	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/cloud"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"testing"
 )
 
 type snapshotConnector struct {
@@ -43,27 +44,34 @@ func (c *snapshotConnector) GetSnapshotByName(context.Context, string) (*cloud.S
 	if c.snapshot == nil {
 		return nil, cloud.ErrNotFound
 	}
+
 	return c.snapshot, nil
 }
+
 func (c *snapshotConnector) GetVolumeByID(context.Context, string) (*cloud.Volume, error) {
 	c.volumeLookups++
+
 	return &cloud.Volume{ID: "vol-1", Size: 4294967296}, nil
 }
+
 func (c *snapshotConnector) CreateSnapshot(context.Context, string, string) (*cloud.Snapshot, error) {
 	c.creates++
 	c.snapshot = &cloud.Snapshot{ID: "snap-1", VolumeID: "vol-1", Name: "snapshot-pvc", Size: 4294967296, State: "BackedUp", CreatedAt: "2026-10-06T18:10:42+0000"}
+
 	return c.snapshot, nil
 }
+
 func (c *snapshotConnector) ListSnapshots(context.Context, string, string) ([]*cloud.Snapshot, error) {
 	return []*cloud.Snapshot{c.snapshot}, nil
 }
+
 func TestSnapshotCreateRetryAndListPreserveDurableReceipt(t *testing.T) {
 	connector := &snapshotConnector{}
 	controller := NewControllerServer(connector)
 	request := &csi.CreateSnapshotRequest{Name: "snapshot-pvc", SourceVolumeId: "vol-1"}
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		result, err := controller.CreateSnapshot(context.Background(), request)
-		if err != nil || result.Snapshot.SizeBytes != 4294967296 || !result.Snapshot.ReadyToUse || result.Snapshot.SnapshotId != "snap-1" {
+		if err != nil || result.GetSnapshot().GetSizeBytes() != 4294967296 || !result.GetSnapshot().GetReadyToUse() || result.GetSnapshot().GetSnapshotId() != "snap-1" {
 			t.Fatalf("invalid receipt: %+v %v", result, err)
 		}
 	}
@@ -71,10 +79,11 @@ func TestSnapshotCreateRetryAndListPreserveDurableReceipt(t *testing.T) {
 		t.Fatalf("retry accessed source or duplicated snapshot: %+v", connector)
 	}
 	result, err := controller.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{})
-	if err != nil || len(result.Entries) != 1 || result.Entries[0].Snapshot.SizeBytes != 4294967296 || !result.Entries[0].Snapshot.ReadyToUse {
+	if err != nil || len(result.GetEntries()) != 1 || result.GetEntries()[0].GetSnapshot().GetSizeBytes() != 4294967296 || !result.GetEntries()[0].GetSnapshot().GetReadyToUse() {
 		t.Fatalf("invalid list receipt: %+v %v", result, err)
 	}
 }
+
 func TestSnapshotRetryFailsClosedForWrongSourceOrUnusableReceipt(t *testing.T) {
 	for _, tc := range []struct {
 		name, state, source string
@@ -96,7 +105,7 @@ func TestSnapshotRetryFailsClosedForWrongSourceOrUnusableReceipt(t *testing.T) {
 			if status.Code(err) != tc.want {
 				t.Fatalf("wanted %v got %v", tc.want, err)
 			}
-			if err == nil && result.Snapshot.ReadyToUse != tc.ready {
+			if err == nil && result.GetSnapshot().GetReadyToUse() != tc.ready {
 				t.Fatalf("false readiness: %+v", result)
 			}
 			if connector.creates != 0 || connector.volumeLookups != 0 {
@@ -105,6 +114,7 @@ func TestSnapshotRetryFailsClosedForWrongSourceOrUnusableReceipt(t *testing.T) {
 		})
 	}
 }
+
 func TestSnapshotLookupFailureDoesNotCreate(t *testing.T) {
 	connector := &snapshotConnector{lookupErr: errors.New("backend unavailable")}
 	_, err := NewControllerServer(connector).CreateSnapshot(context.Background(), &csi.CreateSnapshotRequest{Name: "snapshot-pvc", SourceVolumeId: "vol-1"})

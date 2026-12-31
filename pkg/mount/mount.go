@@ -162,6 +162,7 @@ func (m *mounter) getDevicePathBySerialID(ctx context.Context, volumeID string) 
 			if m.verifyDevice(ctx, source, volumeID) {
 				return source, nil
 			}
+
 			continue
 		}
 		if !os.IsNotExist(err) {
@@ -242,8 +243,10 @@ func (m *mounter) verifyDevice(ctx context.Context, devicePath string, volumeID 
 	}
 	if !deviceSerialMatches(props, volumeID) {
 		logger.V(4).Info("Device serial does not match requested volume", "devicePath", devicePath, "volumeID", volumeID)
+
 		return false
 	}
+
 	return true
 }
 
@@ -266,6 +269,7 @@ func deviceSerialMatches(props map[string]string, volumeID string) bool {
 		}
 	}
 	serial = strings.ToLower(strings.ReplaceAll(serial, "-", ""))
+
 	return serial == full || serial == diskUUIDToSerial(full)
 }
 

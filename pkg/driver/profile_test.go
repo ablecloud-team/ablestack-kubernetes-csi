@@ -23,12 +23,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"gopkg.in/yaml.v3"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestPublishedCsiProfileMatchesFilesAndHostDeviceIdentity(t *testing.T) {
@@ -65,72 +67,99 @@ func TestPublishedCsiProfileMatchesFilesAndHostDeviceIdentity(t *testing.T) {
 	dec := yaml.NewDecoder(strings.NewReader(string(raw)))
 	foundNode := false
 	for {
-		var d map[string]interface{}
+		var d struct {
+			Kind string    `yaml:"kind"`
+			Spec yaml.Node `yaml:"spec"`
+		}
 		err = dec.Decode(&d)
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
 			t.Fatal(err)
 		}
-		kind, _ := d["kind"].(string)
-		if kind == "Secret" {
+		switch d.Kind {
+		case "Secret":
 			t.Fatal("published profile must not contain a credential Secret")
-		}
-		if kind == "ServiceAccount" {
-			if _, ok := d["spec"]; ok {
+		case "ServiceAccount":
+			if d.Spec.Kind != 0 {
 				t.Fatal("invalid ServiceAccount spec")
 			}
-		}
-		if kind != "DaemonSet" && kind != "Deployment" {
-			continue
-		}
-		spec := d["spec"].(map[string]interface{})["template"].(map[string]interface{})["spec"].(map[string]interface{})
-		ports := map[string]bool{}
-		for _, value := range spec["containers"].([]interface{}) {
-			c := value.(map[string]interface{})
-			image := c["image"].(string)
-			if !strings.Contains(image, "@sha256:") {
-				t.Fatalf("mutable image: %s", image)
-			}
-			if values, ok := c["ports"].([]interface{}); ok {
-				for _, value := range values {
-					name := value.(map[string]interface{})["name"].(string)
-					if len(name) > 15 || ports[name] {
-						t.Fatalf("invalid or duplicate port name: %s", name)
-					}
-					ports[name] = true
-				}
-			}
-			if c["name"] == "cloudstack-csi-node" {
+		case "DaemonSet", "Deployment":
+			if checkProfileWorkload(t, d.Spec, profile.DriverImage) {
 				foundNode = true
-				if image != profile.DriverImage {
-					t.Fatal("driver image mismatch")
-				}
-				readonlyUdev := false
-				for _, value := range c["volumeMounts"].([]interface{}) {
-					m := value.(map[string]interface{})
-					if m["name"] == "udev-dir" && m["mountPath"] == "/run/udev" && m["readOnly"] == true {
-						readonlyUdev = true
-					}
-				}
-				if !readonlyUdev {
-					t.Fatal("serial validation requires the host udev database read-only")
-				}
-				hostUdev := false
-				for _, value := range spec["volumes"].([]interface{}) {
-					v := value.(map[string]interface{})
-					if v["name"] == "udev-dir" && v["hostPath"].(map[string]interface{})["path"] == "/run/udev" {
-						hostUdev = true
-					}
-				}
-				if !hostUdev {
-					t.Fatal("host udev volume missing")
-				}
 			}
 		}
 	}
 	if !foundNode {
 		t.Fatal("node driver missing")
 	}
+}
+
+type profilePod struct {
+	Containers []struct {
+		Name         string
+		Image        string
+		Ports        []struct{ Name string }
+		VolumeMounts []struct {
+			Name      string
+			MountPath string `yaml:"mountPath"`
+			ReadOnly  bool   `yaml:"readOnly"`
+		} `yaml:"volumeMounts"`
+	}
+	Volumes []struct {
+		Name     string
+		HostPath struct{ Path string } `yaml:"hostPath"`
+	}
+}
+
+func checkProfileWorkload(t *testing.T, spec yaml.Node, image string) bool {
+	t.Helper()
+	var workload struct{ Template struct{ Spec profilePod } }
+	if err := spec.Decode(&workload); err != nil {
+		t.Fatal(err)
+	}
+	pod := workload.Template.Spec
+	if len(pod.Containers) == 0 {
+		t.Fatal("missing workload containers")
+	}
+	ports := map[string]bool{}
+	found := false
+	for _, c := range pod.Containers {
+		if !strings.Contains(c.Image, "@sha256:") {
+			t.Fatalf("mutable image: %s", c.Image)
+		}
+		for _, port := range c.Ports {
+			if port.Name == "" || len(port.Name) > 15 || ports[port.Name] {
+				t.Fatalf("invalid or duplicate port name: %s", port.Name)
+			}
+			ports[port.Name] = true
+		}
+		if c.Name != "cloudstack-csi-node" {
+			continue
+		}
+		if c.Image != image {
+			t.Fatal("driver image mismatch")
+		}
+		found = true
+		readonly := false
+		for _, m := range c.VolumeMounts {
+			if m.Name == "udev-dir" && m.MountPath == "/run/udev" && m.ReadOnly {
+				readonly = true
+			}
+		}
+		if !readonly {
+			t.Fatal("serial validation requires the host udev database read-only")
+		}
+	}
+	if found {
+		for _, v := range pod.Volumes {
+			if v.Name == "udev-dir" && v.HostPath.Path == "/run/udev" {
+				return true
+			}
+		}
+		t.Fatal("host udev volume missing")
+	}
+
+	return false
 }
