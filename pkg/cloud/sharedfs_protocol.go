@@ -483,10 +483,10 @@ func (c *client) deleteReusedSharedData(ctx context.Context, svc *sharedService)
 	if ownedName == "" || ownedName != svc.ownedDataName {
 		return errors.New("SharedFS DATA no longer matches this PVC")
 	}
+	if vol.VirtualMachineID != "" && vol.VirtualMachineID != svc.fs.text("virtualmachineid") {
+		return errors.New("SharedFS DATA moved to another VM")
+	}
 	if vol.VirtualMachineID != "" {
-		if vol.VirtualMachineID != svc.fs.text("virtualmachineid") {
-			return errors.New("SharedFS DATA moved to another VM")
-		}
 		instance := svc.instance.text("id")
 		if err := c.sharedJob(ctx, "detachStorageServiceBackingVolume",
 			sharedArgs{"instanceid": instance, "volumeid": svc.dataID}); err != nil {

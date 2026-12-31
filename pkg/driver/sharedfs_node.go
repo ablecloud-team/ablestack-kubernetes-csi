@@ -166,6 +166,7 @@ func (ns *nodeServer) stageFileShare(ctx context.Context, req *csi.NodeStageVolu
 		if protocol == cloud.SharedFSSMB && (errors.Is(err, os.ErrPermission) || strings.Contains(strings.ToLower(err.Error()), "permission denied")) {
 			return status.Error(codes.PermissionDenied, "SMB access denied; verify the PV stage Secret and Mold client ACL before retry")
 		}
+
 		return status.Errorf(codes.Unavailable, "%s mount failed for SharedFS %s", protocol, req.GetVolumeId())
 	}
 

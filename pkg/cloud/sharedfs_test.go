@@ -63,10 +63,7 @@ func TestSharedFSActivationReusesBackingData(t *testing.T) {
 			enabled = true
 		case "listStorageNfsExports":
 			if created {
-				state, path := sharedAllocated, ""
-				if acl {
-					state, path = sharedReady, "VERIFIED"
-				}
+				state, path := activationState(acl)
 				row("storagenfsexport", map[string]interface{}{"id": "export", "name": "pvc-data", "volumeid": "data", "state": state, "pathstatus": path})
 			}
 		case "createStorageNfsExport":
@@ -338,4 +335,12 @@ func TestLegacyNFSRequiresCanonicalMappedExport(t *testing.T) {
 	if verifyPublishedShare(svc, row) == nil {
 		t.Fatal("accepted legacy layout for SMB")
 	}
+}
+
+func activationState(acl bool) (string, string) {
+	if acl {
+		return sharedReady, "VERIFIED"
+	}
+
+	return sharedAllocated, ""
 }

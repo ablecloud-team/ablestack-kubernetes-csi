@@ -91,6 +91,7 @@ func sharedCredentials(ctx context.Context, handle string, create bool) (map[str
 		if apierrors.IsNotFound(err) {
 			return nil, status.Error(codes.FailedPrecondition, "PV stage Secret missing in mold-csi-auth; check the PV nodeStageSecretRef and restore the matching credentials")
 		}
+
 		return nil, status.Error(codes.Unavailable, "SharedFS stage secret is unavailable")
 	}
 	if secret.Labels[sharedAuthOwner] != ref.ID || secret.Annotations[sharedAuthOwner] != handle {

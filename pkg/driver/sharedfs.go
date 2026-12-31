@@ -144,16 +144,8 @@ func (cs *controllerServer) createSharedVolume(ctx context.Context, req *csi.Cre
 	if _, err := uuid.ParseUUID(pvcID); err != nil || pvcID == req.GetName() {
 		return nil, status.Error(codes.InvalidArgument, "SharedFS requires the provisioner's PVC UID")
 	}
-	required := []string{sharedNetworkKey, DiskOfferingKey}
-	if params[sharedExistingKey] == "" {
-		required = append(required, sharedOfferingKey)
-	} else {
-		required = append(required, sharedExistingKey)
-	}
-	for _, key := range required {
-		if _, err := uuid.ParseUUID(params[key]); err != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "SharedFS requires a UUID for %s", key)
-		}
+	if err := validateSharedIDs(params); err != nil {
+		return nil, err
 	}
 	size, err := determineSize(req)
 	if err != nil {
@@ -279,12 +271,11 @@ func (cs *controllerServer) releaseSharedVolume(ctx context.Context, handle, nod
 		}
 
 		return deleteSharedCredentials(ctx, handle)
-	} else {
-		if _, err := uuid.ParseUUID(node); err != nil {
-			return status.Error(codes.InvalidArgument, "SharedFS requires a Mold node UUID")
-		}
-		err = backend.UnpublishSharedFS(ctx, ref, node)
 	}
+	if _, err := uuid.ParseUUID(node); err != nil {
+		return status.Error(codes.InvalidArgument, "SharedFS requires a Mold node UUID")
+	}
+	err = backend.UnpublishSharedFS(ctx, ref, node)
 	if err != nil && !errors.Is(err, cloud.ErrNotFound) {
 		return sharedStatus(err)
 	}
@@ -346,4 +337,20 @@ func (q *sharedWriterQueue) acquire(ctx context.Context, id string) (func(), err
 
 		return nil, status.FromContextError(wait.Err()).Err()
 	}
+}
+
+func validateSharedIDs(params map[string]string) error {
+	required := []string{sharedNetworkKey, DiskOfferingKey}
+	if params[sharedExistingKey] == "" {
+		required = append(required, sharedOfferingKey)
+	} else {
+		required = append(required, sharedExistingKey)
+	}
+	for _, key := range required {
+		if _, err := uuid.ParseUUID(params[key]); err != nil {
+			return status.Errorf(codes.InvalidArgument, "SharedFS requires a UUID for %s", key)
+		}
+	}
+
+	return nil
 }

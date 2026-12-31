@@ -224,6 +224,7 @@ func findSharedDevice(s sharedSession) (string, error) {
 	if selected != "" {
 		return selected, nil
 	}
+
 	return "", os.ErrNotExist
 }
 
@@ -363,6 +364,7 @@ func connectSharedISCSI(ctx context.Context, s sharedSession, initiator string, 
 		if errors.As(loginErr, &exit) && exit.ExitCode() == 24 {
 			return status.Error(codes.PermissionDenied, "iSCSI login rejected; check CHAP stage Secret and initiator ACL")
 		}
+
 		return status.Error(codes.Unavailable, "SharedFS iSCSI login failed")
 	}
 
@@ -593,6 +595,7 @@ func detachSharedISCSI(ctx context.Context, s sharedSession, initiator string) e
 		if sid, err := kernelSession(s); err != nil || sid != "" {
 			return errors.New("waiting for session removal")
 		}
+
 		return nil
 	}
 	logoutErr := exec.CommandContext(ctx, "iscsiadm", append(append([]string{}, args...), "--logout")...).Run() // #nosec G204 -- port, address and target name are validated before invocation.
