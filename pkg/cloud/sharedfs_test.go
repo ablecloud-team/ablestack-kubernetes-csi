@@ -266,3 +266,23 @@ func TestSharedFSNVMeCreatesHostACLWithoutCHAP(t *testing.T) {
 		t.Fatal("NVMe-oF Host NQN access was not created")
 	}
 }
+
+func TestSharedStartRetryRequiresMatchingReceipt(t *testing.T) {
+	name := sharedName("cluster", "claim", "nfs")
+	text := func(v string) json.RawMessage { b, _ := json.Marshal(v); return b }
+	fs := sharedReply{"id": text("fs"), "name": text(name), "creationrequestid": text(requestUUID(name)),
+		"state": text("Error"), "creationstage": text("START_RETRY"), "backingmode": text("NEW"),
+		"virtualmachineid": text("vm"), "vmstate": text("Stopped")}
+	if !retrySharedStart(fs, name) {
+		t.Fatal("expected original stopped VM to be eligible")
+	}
+	for k, v := range map[string]string{"name": "other", "creationrequestid": "other", "creationstage": "CANCELLED", "backingmode": "EXISTING",
+		"vmstate": "Running", "state": "Ready", "virtualmachineid": "", "id": ""} {
+		old := fs[k]
+		fs[k] = text(v)
+		if retrySharedStart(fs, name) {
+			t.Errorf("unexpected retry for %s", k)
+		}
+		fs[k] = old
+	}
+}

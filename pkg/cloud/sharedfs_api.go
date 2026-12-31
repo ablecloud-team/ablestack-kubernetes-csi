@@ -334,6 +334,15 @@ func sharedName(clusterID, pvcID, protocol string) string {
 	return "cks-pvc-" + strings.ReplaceAll(clusterID, "-", "") + "-" + strings.ReplaceAll(pvcID, "-", "") + "-" + protocol
 }
 
+// Retry only a start failure identified by the original Mold creation receipt.
+// A cancelled journal is terminal. Never replace the PVC or manufacture a new ID.
+func retrySharedStart(fs sharedReply, name string) bool {
+	return fs.text("state") == "Error" && fs.text("creationstage") == "START_RETRY" &&
+		fs.text("backingmode") == "NEW" && fs.text("name") == name &&
+		fs.text("creationrequestid") == requestUUID(name) && fs.text("id") != "" &&
+		fs.text("virtualmachineid") != "" && fs.text("vmstate") == "Stopped"
+}
+
 func (c *client) CreateSharedFS(ctx context.Context, req SharedFSRequest) (*SharedFSVolume, error) {
 	cluster, err := c.clusterForSharedFS(ctx, req.NetworkID)
 	if err != nil {
@@ -352,7 +361,15 @@ func (c *client) CreateSharedFS(ctx context.Context, req SharedFSRequest) (*Shar
 		return nil, err
 	}
 	fs, err := oneShared(result, "name", name)
-	if errors.Is(err, ErrNotFound) {
+	if err == nil && fs.text("state") == "Error" {
+		switch fs.text("creationstage") {
+		case "CANCELLED":
+			return nil, fmt.Errorf("Mold SharedFS %s allocation cancelled; check VM start events and confirm cleanup in Mold before a new request. No automatic replacement", fs.text("id"))
+		case "CLEANUP_PENDING", "CORRUPT", "OBSERVATION_PENDING":
+			return nil, fmt.Errorf("Mold SharedFS %s requires operator review in Mold (%s); preserve the PVC and DATA", fs.text("id"), fs.text("creationstage"))
+		}
+	}
+	if errors.Is(err, ErrNotFound) || (err == nil && retrySharedStart(fs, name)) {
 		params := sharedArgs{
 			"name": name, "requestid": requestUUID(name), "zoneid": cluster.text("zoneid"),
 			"networkid": req.NetworkID, "diskofferingid": req.DiskOfferingID, "storageid": req.StorageID,
