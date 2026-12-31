@@ -290,3 +290,27 @@ func TestSharedStartRetryRequiresMatchingReceipt(t *testing.T) {
 		fs[k] = old
 	}
 }
+
+func TestLegacyNFSRequiresCanonicalMappedExport(t *testing.T) {
+	svc := &sharedService{protocol: SharedFSNFS, dataID: "data"}
+	text := func(v string) json.RawMessage { b, _ := json.Marshal(v); return b }
+	row := sharedReply{"state": text(sharedReady), "pathstatus": text("LEGACY"),
+		"mappingstatus": text("EXACT"), "runtimedevicepath": text("/dev/sdb"),
+		"volumeuuid": text("data"), "volumemountpath": text("/srv/ablestack-storage/volumes/data"),
+		"path": text("/export/pvc"), "relativepath": text("export/pvc")}
+	if err := verifyPublishedShare(svc, row); err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range map[string]string{"state": "Allocated", "pathstatus": "UNAVAILABLE", "mappingstatus": "AMBIGUOUS", "runtimedevicepath": "", "volumeuuid": "other", "volumemountpath": "/tmp", "path": "/export/other", "relativepath": "export/other"} {
+		old := row[k]
+		row[k] = text(v)
+		if verifyPublishedShare(svc, row) == nil {
+			t.Errorf("accepted mismatched %s", k)
+		}
+		row[k] = old
+	}
+	svc.protocol = SharedFSSMB
+	if verifyPublishedShare(svc, row) == nil {
+		t.Fatal("accepted legacy layout for SMB")
+	}
+}
