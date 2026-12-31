@@ -11,3 +11,11 @@
 1. 공식 예제 examples/k8s/sharedfs-native-storageclasses.yaml을 기준으로 시험망과 오퍼링을 지정한다. SMB와 iSCSI의 node-stage-secret 참조를 유지한다.
 2. Headlamp에서 PVC UID, PV 이름, 소비 노드, 최초 이벤트와 재시도 시각을 저장한다. 첫 Pod는 전용 표식을 쓰고 후속 Pod는 쓰기 전에 동일한 표식을 확인한다.
 3. 재배치와 삭제 전후에 PV 단계, 원본 식별자, ACL과 실제 DATA를 함께 확인한다. 장치명 변경은 WWID와 원본 데이터로 판정한다.
+
+### SMB 중지와 복구 (#2438)
+
+- 재시작 전 애플리케이션의 새 쓰기를 중지하고 열린 파일을 동기화한다. Mold에서 활성 세션을 확인한 뒤 작업한다. 연결 수가 0이어도 쓰기 완료가 보장되지는 않는다.
+- Headlamp에서 별도 Pod 두 개로 동일 RWX PVC에 저장한 고유값을 확인한다. 종료형은 restartPolicy Never와 `set -e; cat /data/test39`를 반복한다. 재시도형은 `while true; do timeout 10 cat /data/test39 || echo READ-RETRY; sleep 8; done`으로 읽기만 재시도한다. 관찰 중 두 Pod의 로그와 시간, 노드를 기록한다.
+- 서버 복구 뒤 최초 원본과 일치해야 한다. 쓰기 결과가 불명확하면 파일과 트랜잭션 기록부터 확인한다. 자동으로 같은 쓰기를 반복하지 않는다. 새 경로에 고유값을 쓰고 동기화한 뒤 다시 읽는다.
+- 종료된 프로세스는 서버가 복구해 주지 않는다. 상시 서비스는 Deployment의 Always와 애플리케이션 수준 재접속을 사용한다. 단발 작업은 중복 실행에 안전한 경우에만 OnFailure를 사용한다.
+- 연결 오류가 계속되면 같은 PVC의 소비자를 정상 종료하고 분리 완료 후 기존 PVC를 다시 지정한다. 원본 확인 전 새 PVC를 만들거나 강제 해제하지 않는다. 인증 거절은 참조한 PV별 Secret과 서버 접근 정책을 확인하고 수정한 뒤 재시도한다.

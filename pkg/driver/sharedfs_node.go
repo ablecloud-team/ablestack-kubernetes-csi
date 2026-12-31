@@ -25,10 +25,12 @@ import (
 	"errors"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/cloud"
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -69,6 +71,36 @@ func (ns *nodeServer) stageSharedVolume(ctx context.Context, req *csi.NodeStageV
 	return &csi.NodeStageVolumeResponse{}, nil
 }
 
+// inspectSMB never unmounts a live bind or probes an unknown filesystem.
+func inspectSMB(ctx context.Context, path, source string) (bool, error) {
+	raw, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil || !filepath.IsAbs(path) || strings.ContainsAny(path, " \t\r\n\\") {
+		return false, status.Error(codes.FailedPrecondition, "Cannot verify SMB mount identity")
+	}
+	matched := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		left, right, ok := strings.Cut(line, " - ")
+		fields := strings.Fields(left)
+		if len(fields) < 5 || fields[4] != filepath.Clean(path) {
+			continue
+		}
+		device := strings.Fields(right)
+		if !ok || matched || len(device) < 2 || device[0] != "cifs" || device[1] != source || fields[3] != "/" {
+			return false, status.Error(codes.FailedPrecondition, "SMB mount source differs or is ambiguous; drain consumers and verify PVC")
+		}
+		matched = true
+	}
+	if !matched {
+		return false, nil
+	}
+	probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if exec.CommandContext(probe, "stat", "-f", filepath.Clean(path)).Run() != nil {
+		return true, status.Error(codes.Unavailable, "SMB mount not responding; check Mold sessions, drain consumers and recreate Pod with same PVC if needed")
+	}
+	return true, nil
+}
+
 func (ns *nodeServer) stageFileShare(ctx context.Context, req *csi.NodeStageVolumeRequest, protocol string) error {
 	pub := req.GetPublishContext()
 	if !sharedExportPath.MatchString(pub["share"]) {
@@ -83,7 +115,20 @@ func (ns *nodeServer) stageFileShare(ctx context.Context, req *csi.NodeStageVolu
 	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
 		return status.Error(codes.InvalidArgument, "Invalid SharedFS port")
 	}
-	mounted, err := ns.isMounted(ctx, target)
+	var mounted bool
+	var err error
+	if protocol == cloud.SharedFSSMB {
+		if req.GetSecrets()["password"] == "" || pub["username"] == "" {
+			return status.Error(codes.InvalidArgument, "SMB credentials missing; check node-stage-secret-name and node-stage-secret-namespace")
+		}
+		mounted, err = inspectSMB(ctx, target, source)
+		if mounted || err != nil {
+			return err
+		}
+	} else {
+		mounted, err = ns.isMounted(ctx, target)
+	}
+
 	if mounted {
 		device, _, err := ns.mounter.GetDeviceName(target)
 		if err != nil || device != source {
@@ -113,6 +158,9 @@ func (ns *nodeServer) stageFileShare(ctx context.Context, req *csi.NodeStageVolu
 		options = append(options, "credentials="+file)
 	}
 	if err := ns.mounter.Mount(source, target, filesystem, options); err != nil {
+		if protocol == cloud.SharedFSSMB && (errors.Is(err, os.ErrPermission) || strings.Contains(strings.ToLower(err.Error()), "permission denied")) {
+			return status.Error(codes.PermissionDenied, "SMB access denied; verify the PV stage Secret and Mold client ACL before retry")
+		}
 		return status.Errorf(codes.Unavailable, "%s mount failed for SharedFS %s", protocol, req.GetVolumeId())
 	}
 
@@ -186,7 +234,26 @@ func (ns *nodeServer) publishSharedNode(ctx context.Context, req *csi.NodePublis
 	if !sharedCapabilities(route, []*csi.VolumeCapability{capability}) || staging == "" || target == "" {
 		return nil, status.Error(codes.InvalidArgument, "Invalid SharedFS publication parameters")
 	}
-	mounted, err := ns.isMounted(ctx, target)
+	var mounted bool
+	var err error
+	if route == cloud.SharedFSSMB {
+		pub := req.GetPublishContext()
+		source := "//" + pub["server"] + pub["share"]
+		ok, e := inspectSMB(ctx, staging, source)
+		if e != nil {
+			return nil, e
+		}
+		if !ok {
+			return nil, status.Error(codes.FailedPrecondition, "Stage the SMB share before publishing")
+		}
+		mounted, err = inspectSMB(ctx, target, source)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		mounted, err = ns.isMounted(ctx, target)
+	}
+
 	if mounted {
 		return &csi.NodePublishVolumeResponse{}, nil
 	}
