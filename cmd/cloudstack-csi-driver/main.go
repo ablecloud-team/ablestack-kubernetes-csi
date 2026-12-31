@@ -30,15 +30,14 @@ import (
 	"os"
 	"strings"
 
+	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/cloud"
+	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/driver"
 	flag "github.com/spf13/pflag"
 	"k8s.io/component-base/featuregate"
 	"k8s.io/component-base/logs"
 	logsapi "k8s.io/component-base/logs/api/v1"
 	"k8s.io/component-base/logs/json"
 	"k8s.io/klog/v2"
-
-	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/cloud"
-	"github.com/ablecloud-team/ablestack-kubernetes-csi/pkg/driver"
 )
 
 func main() {

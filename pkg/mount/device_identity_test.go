@@ -21,10 +21,11 @@ package mount
 
 import (
 	"context"
+	"testing"
+
 	kmount "k8s.io/mount-utils"
 	kexec "k8s.io/utils/exec"
 	fakeexec "k8s.io/utils/exec/testing"
-	"testing"
 )
 
 func TestVerifyDeviceRequiresVolumeIdentity(t *testing.T) {
@@ -48,12 +49,14 @@ func TestVerifyDeviceRequiresVolumeIdentity(t *testing.T) {
 					if cmd != "blockdev" {
 						t.Fatalf("unexpected command %s", cmd)
 					}
+
 					return fakeexec.InitFakeCmd(&fakeexec.FakeCmd{OutputScript: []fakeexec.FakeAction{func() ([]byte, []byte, error) { return []byte("4294967296"), nil, nil }}}, cmd, args...)
 				},
 				func(cmd string, args ...string) kexec.Cmd {
 					if cmd != "udevadm" {
 						t.Fatalf("unexpected command %s", cmd)
 					}
+
 					return fakeexec.InitFakeCmd(&fakeexec.FakeCmd{OutputScript: []fakeexec.FakeAction{func() ([]byte, []byte, error) { return []byte(tc.properties), nil, nil }}}, cmd, args...)
 				},
 			}}

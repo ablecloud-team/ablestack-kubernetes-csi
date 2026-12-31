@@ -38,6 +38,7 @@ type existingVolumeConnector struct {
 func (c existingVolumeConnector) GetVolumeByName(context.Context, string) (*cloud.Volume, error) {
 	return c.volume, nil
 }
+
 func TestRestoreRetryChecksStateAndContentSource(t *testing.T) {
 	for _, tc := range []struct {
 		name, state, source string
@@ -57,7 +58,7 @@ func TestRestoreRetryChecksStateAndContentSource(t *testing.T) {
 			if status.Code(err) != tc.want {
 				t.Fatalf("want %v got %v", tc.want, err)
 			}
-			if tc.want == codes.OK && (response.Volume.ContentSource.GetSnapshot().GetSnapshotId() != "snapshot-1" || response.Volume.CapacityBytes != 4294967296) {
+			if tc.want == codes.OK && (response.GetVolume().GetContentSource().GetSnapshot().GetSnapshotId() != "snapshot-1" || response.GetVolume().GetCapacityBytes() != 4294967296) {
 				t.Fatal("successful retry lost content source or size")
 			}
 		})

@@ -40,19 +40,27 @@ type stageTestMounter struct {
 func (m *stageTestMounter) GetDevicePath(context.Context, string) (string, error) {
 	return m.source, nil
 }
+
 func (m *stageTestMounter) GetDeviceName(string) (string, int, error) {
 	return m.device, m.references, nil
 }
+
 func (m *stageTestMounter) FormatAndMount(string, string, string, []string) error {
 	m.formats++
+
 	return nil
 }
-func (m *stageTestMounter) Unstage(string) error { m.unstages++; return nil }
+
+func (m *stageTestMounter) Unstage(string) error {
+	m.unstages++
+
+	return nil
+}
 
 func TestNodeStageRejectsStaleDeviceWithoutFormatting(t *testing.T) {
 	dir := t.TempDir()
 	source := filepath.Join(dir, "sdc")
-	if err := os.WriteFile(source, nil, 0600); err != nil {
+	if err := os.WriteFile(source, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	alias := filepath.Join(dir, "by-id")

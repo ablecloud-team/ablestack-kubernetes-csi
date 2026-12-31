@@ -40,6 +40,7 @@ func TestNodeAndVolumeLookupUseMoldSHA256(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if err := r.ParseForm(); err != nil {
 			t.Error(err)
+
 			return
 		}
 		parameters := r.Form
@@ -59,6 +60,7 @@ func TestNodeAndVolumeLookupUseMoldSHA256(t *testing.T) {
 		if parameters.Get("apiKey") != "test-api-key" || parameters.Get("signature") != base64.StdEncoding.EncodeToString(mac.Sum(nil)) {
 			t.Error("unexpected Mold signature")
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
+
 			return
 		}
 		command := strings.ToLower(parameters.Get("command"))

@@ -24,14 +24,15 @@ package cloud
 import (
 	"context"
 	"fmt"
-	"github.com/ablecloud-team/ablestack-mold-go/v2/cloudstack"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/ablecloud-team/ablestack-mold-go/v2/cloudstack"
 )
 
 func TestSnapshotLookupsPreserveSizeAndCreationTime(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprint(w, `{"listsnapshotsresponse":{"count":1,"snapshot":[{"id":"snap-1","name":"snapshot-pvc","state":"BackedUp","virtualsize":4294967296,"created":"2026-10-06T18:10:42+0000","volumeid":"vol-1","snapshotcontext":{"restore":{"available":true,"diskofferingid":"gfs2","size":4294967296}}}]}}`)
 	}))
 	defer server.Close()
@@ -47,6 +48,7 @@ func TestSnapshotLookupsPreserveSizeAndCreationTime(t *testing.T) {
 		t.Fatalf("missing captured offering: %+v %v", s, err)
 	}
 }
+
 func TestVolumeReceiptIncludesStateAndSnapshotTag(t *testing.T) {
 	v := mapVolume(&cloudstack.Volume{Id: "vol-1", State: "Destroy", Tags: []cloudstack.Tags{{Key: "mold.csi.snapshot-id", Value: "snap-1"}}})
 	if v.State != "Destroy" || v.SnapshotID != "snap-1" {
