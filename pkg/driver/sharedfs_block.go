@@ -290,6 +290,9 @@ func connectSharedDevice(ctx context.Context, s sharedSession, initiator, nodeID
 
 func connectSharedISCSI(ctx context.Context, s sharedSession, initiator string, secrets map[string]string) error {
 	user, password := secrets["username"], secrets["password"]
+	if user == "" || password == "" {
+		return status.Error(codes.InvalidArgument, "Missing CHAP credentials; verify node-stage-secret-name and node-stage-secret-namespace")
+	}
 	if !sharedAuthValue.MatchString(user) || !sharedAuthValue.MatchString(password) {
 		return status.Error(codes.InvalidArgument, "A valid iSCSI CHAP stage secret is required")
 	}
@@ -343,7 +346,11 @@ func connectSharedISCSI(ctx context.Context, s sharedSession, initiator string, 
 		}
 	}
 	// #nosec G204 -- port, address and target name are validated before invocation.
-	if exec.CommandContext(ctx, "iscsiadm", append(args, "--login")...).Run() != nil {
+	if loginErr := exec.CommandContext(ctx, "iscsiadm", append(args, "--login")...).Run(); loginErr != nil {
+		var exit *exec.ExitError
+		if errors.As(loginErr, &exit) && exit.ExitCode() == 24 {
+			return status.Error(codes.PermissionDenied, "iSCSI login rejected; check CHAP stage Secret and initiator ACL")
+		}
 		return status.Error(codes.Unavailable, "SharedFS iSCSI login failed")
 	}
 

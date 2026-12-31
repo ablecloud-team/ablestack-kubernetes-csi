@@ -85,12 +85,21 @@ func sharedCredentials(ctx context.Context, handle string, create bool) (map[str
 		}
 	}
 	if err != nil {
+		if apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) {
+			return nil, status.Error(codes.PermissionDenied, "Check CSI service account access to mold-csi-auth")
+		}
+		if apierrors.IsNotFound(err) {
+			return nil, status.Error(codes.FailedPrecondition, "PV stage Secret missing in mold-csi-auth; check the PV nodeStageSecretRef and restore the matching credentials")
+		}
 		return nil, status.Error(codes.Unavailable, "SharedFS stage secret is unavailable")
 	}
 	if secret.Labels[sharedAuthOwner] != ref.ID || secret.Annotations[sharedAuthOwner] != handle {
 		return nil, status.Error(codes.FailedPrecondition, "SharedFS stage secret belongs to a different volume")
 	}
 
+	if len(secret.Data["username"]) == 0 || len(secret.Data["password"]) == 0 {
+		return nil, status.Error(codes.FailedPrecondition, "PV stage Secret requires username and password keys")
+	}
 	values := make(map[string]string, len(secret.Data))
 	for key, value := range secret.Data {
 		values[key] = string(value)

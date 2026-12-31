@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"net/netip"
 	"slices"
 	"sort"
 	"strconv"
@@ -530,7 +531,11 @@ func (c *client) sharedNode(ctx context.Context, nodeID, network string) (string
 		return "", err
 	}
 
-	return nic.text("ipaddress"), nil
+	address, err := netip.ParseAddr(nic.text("ipaddress"))
+	if err != nil || !address.Is4() || !address.IsGlobalUnicast() {
+		return "", errors.New("SharedFS worker IPv4 address unavailable; verify its network before changing ACLs")
+	}
+	return address.String(), nil
 }
 
 func (c *client) ensureSharedProtocol(ctx context.Context, svc *sharedService) error {

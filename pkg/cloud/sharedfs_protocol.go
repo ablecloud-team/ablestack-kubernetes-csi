@@ -198,6 +198,18 @@ func (c *client) sharedAccessList(ctx context.Context, protocol, id string) ([]s
 	return c.sharedList(ctx, api.listACL, sharedArgs{api.aclRef: id})
 }
 
+// Only an exact host ACL is interchangeable with its /32 spelling.
+func matchesSharedPrincipal(row sharedReply, protocol, p string) bool {
+	if p == "" {
+		return false
+	}
+	actual := row.text(protocols[protocol].principalField)
+	if actual == "" {
+		actual = row.text("principal")
+	}
+	return actual == p || (protocol == SharedFSNFS && actual == p+"/32")
+}
+
 func (c *client) grantSharedAccess(ctx context.Context, svc *sharedService, id, p string, secrets map[string]string) error {
 	if svc.protocol == SharedFSSMB {
 		return nil
@@ -208,7 +220,7 @@ func (c *client) grantSharedAccess(ctx context.Context, svc *sharedService, id, 
 		return err
 	}
 	for _, rule := range rows {
-		if rule.text("principal") == p || rule.text(api.principalField) == p {
+		if matchesSharedPrincipal(rule, svc.protocol, p) {
 			return nil
 		}
 	}
@@ -317,7 +329,7 @@ func (c *client) UnpublishSharedFS(ctx context.Context, ref SharedFSReference, n
 		return err
 	}
 	for _, item := range acl {
-		if item.text("principal") != p && item.text(api.principalField) != p {
+		if !matchesSharedPrincipal(item, svc.protocol, p) {
 			continue
 		}
 		intent := sharedArgs{"api": api.removeACL, "resourceid": item.text("id")}
@@ -336,7 +348,7 @@ func (c *client) UnpublishSharedFS(ctx context.Context, ref SharedFSReference, n
 			return err
 		}
 		for _, remaining := range after {
-			if remaining.text("id") == item.text("id") || remaining.text("principal") == p || remaining.text(api.principalField) == p {
+			if remaining.text("id") == item.text("id") || matchesSharedPrincipal(remaining, svc.protocol, p) {
 				return fmt.Errorf("SharedFS access for node %s is still present on %s; waiting for verified removal", nodeID, resource.text("id"))
 			}
 		}
