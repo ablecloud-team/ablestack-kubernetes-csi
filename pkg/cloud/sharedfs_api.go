@@ -168,8 +168,12 @@ func (c *client) sharedJob(ctx context.Context, api string, args sharedArgs) err
 }
 
 func (c *client) sharedConfigure(ctx context.Context, instance, key, api string, args, intent sharedArgs) error {
+	return c.configureSharedResource(ctx, instance, key, api, args, intent, false)
+}
+
+func (c *client) configureSharedResource(ctx context.Context, instance, key, api string, args, intent sharedArgs, ownedEndpoint bool) error {
 	for attempt := 0; ; attempt++ {
-		err := c.configureOnce(ctx, instance, key, api, args, intent)
+		err := c.configureOnce(ctx, instance, key, api, args, intent, ownedEndpoint)
 		if !errors.Is(err, errSharedWriter) || attempt >= 5 {
 			return err
 		}
@@ -199,7 +203,7 @@ func waitSharedWriter(ctx context.Context, attempt int) error {
 }
 
 // Only a specific ACL selected by Unpublish may be retried after Mold
-// confirms non-application at the same revision. Never retry parent deletion.
+// confirms non-application at the same revision. Endpoint deletion requires independent ownership checks.
 func retryableSharedACLRemoval(intent sharedArgs) bool {
 	id, ok := intent["resourceid"].(string)
 	if !ok || id == "" {
@@ -213,7 +217,7 @@ func retryableSharedACLRemoval(intent sharedArgs) bool {
 }
 
 // Query only the operation bound to this mutation. Never resubmit an ambiguous write here.
-func (c *client) observeSharedWrite(ctx context.Context, instance, request string, intent sharedArgs, revision int64, cause error) error {
+func (c *client) observeSharedWrite(ctx context.Context, instance, request string, intent sharedArgs, revision int64, cause error, ownedEndpoint bool) error {
 	query := maps.Clone(intent)
 	query["previousrequestid"] = request
 	wire, err := json.Marshal(query)
@@ -255,7 +259,8 @@ func (c *client) observeSharedWrite(ctx context.Context, instance, request strin
 					}
 					return errSharedPreparationRechecked
 				case "RESOURCE_OBSERVATION_UNAVAILABLE", "PREPARATION_REJECTED":
-					if retryableSharedACLRemoval(intent) ||
+					if (ownedEndpoint && code == "PREPARATION_REJECTED" && op.text("operationid") != "" &&
+						(intent["api"] == "deleteStorageSmbShare" || intent["api"] == "deleteStorageIscsiTarget")) || retryableSharedACLRemoval(intent) ||
 						intent["api"] == "createStorageIscsiAcl" || intent["api"] == "createStorageSmbShare" {
 						return errSharedPreparationRechecked
 					}
@@ -284,7 +289,7 @@ func (c *client) observeSharedWrite(ctx context.Context, instance, request strin
 	return cause
 }
 
-func (c *client) configureOnce(ctx context.Context, instance, key, api string, args, intent sharedArgs) error {
+func (c *client) configureOnce(ctx context.Context, instance, key, api string, args, intent sharedArgs, ownedEndpoint bool) error {
 	preflight, err := json.Marshal(intent)
 	if err != nil {
 		return fmt.Errorf("encode the Mold %s intent: %w", api, err)
@@ -348,7 +353,7 @@ func (c *client) configureOnce(ctx context.Context, instance, key, api string, a
 			return nil
 		}
 		request := args["requestid"].(string)
-		observed := c.observeSharedWrite(ctx, instance, request, intent, observation.Revision, err)
+		observed := c.observeSharedWrite(ctx, instance, request, intent, observation.Revision, err, ownedEndpoint)
 		if errors.Is(observed, errResumeMountedSMB) && attempt == 0 {
 			// The original public arguments are part of Mold's receipt. The
 			// server checks their digest and only mounts the original DATA.

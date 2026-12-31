@@ -426,7 +426,7 @@ func (c *client) DeleteSharedFS(ctx context.Context, ref SharedFSReference) erro
 	if err != nil {
 		return err
 	}
-	if err := c.deleteSharedEndpoint(ctx, svc); err != nil {
+	if err := c.deleteSharedEndpoint(ctx, svc, ref.Mode == SharedFSNew && c.clusterUUID != "" && ref.PVCID != ""); err != nil {
 		return err
 	}
 	if ref.Mode == SharedFSReuse {
@@ -436,7 +436,7 @@ func (c *client) DeleteSharedFS(ctx context.Context, ref SharedFSReference) erro
 	return c.destroyOwnedSharedService(ctx, svc)
 }
 
-func (c *client) deleteSharedEndpoint(ctx context.Context, svc *sharedService) error {
+func (c *client) deleteSharedEndpoint(ctx context.Context, svc *sharedService, dedicated bool) error {
 	resource, err := c.sharedResource(ctx, svc)
 	if errors.Is(err, ErrNotFound) {
 		return nil
@@ -446,7 +446,11 @@ func (c *client) deleteSharedEndpoint(ctx context.Context, svc *sharedService) e
 	}
 	instance := svc.instance.text("id")
 	remove := func(api, id string) error {
-		return c.sharedConfigure(ctx, instance, id, api, sharedArgs{"id": id}, sharedArgs{"api": api, "resourceid": id})
+		if id == "" || instance == "" {
+			return errors.New("missing SharedFS endpoint identity")
+		}
+		// Only DeleteSharedFS has validated this dedicated service against the cluster and PVC.
+		return c.configureSharedResource(ctx, instance, id, api, sharedArgs{"id": id}, sharedArgs{"api": api, "resourceid": id}, dedicated)
 	}
 	if svc.protocol == SharedFSNVMeOF {
 		namespace, err := c.sharedNamespace(ctx, svc)
