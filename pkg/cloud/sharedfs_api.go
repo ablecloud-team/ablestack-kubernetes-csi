@@ -87,7 +87,7 @@ func (c *client) sharedCall(ctx context.Context, api string, args sharedArgs) (s
 	if err := http.CustomRequest(api, p, &result); err != nil {
 		// Storage configuration operations may contain authentication values.
 		if sensitiveSharedArgs(args) {
-			return nil, fmt.Errorf("the Mold %s authentication configuration failed", api)
+			return nil, fmt.Errorf("Mold %s submission failed; check configuration history (sensitive details withheld)", api)
 		}
 
 		return nil, fmt.Errorf("the Mold %s request failed: %w", api, storageAPIError(err))
@@ -157,7 +157,7 @@ func (c *client) sharedJob(ctx context.Context, api string, args sharedArgs) err
 		}
 		if err != nil {
 			if sensitiveSharedArgs(args) {
-				return fmt.Errorf("the Mold %s authentication job failed", api)
+				return fmt.Errorf("Mold %s job failed; check configuration history (sensitive details withheld)", api)
 			}
 
 			return fmt.Errorf("the Mold %s job failed: %w", api, storageAPIError(err))
@@ -223,10 +223,25 @@ func (c *client) observeSharedWrite(ctx context.Context, instance, request strin
 		}
 		switch op.text("state") {
 		case "ROLLED_BACK":
-			if op.text("nextaction") == "RECHECK" && (op.text("failurecode") == "PREPARATION_INTERRUPTED" ||
-				(op.text("failurecode") == "PREPARATION_REJECTED" && intent["api"] == "deleteStorageIscsiAcl" && intent["resourceid"] != nil)) &&
-				state.text("status") == "READY" && state.text("revision") == op.text("baserevision") {
-				return errSharedPreparationRechecked
+			if op.text("nextaction") != "RECHECK" {
+				return cause
+			}
+			code := op.text("failurecode")
+			ready := state.text("status") == "READY" && state.text("revision") == op.text("baserevision")
+			if ready {
+				switch code {
+				case "PREPARATION_INTERRUPTED":
+					return errSharedPreparationRechecked
+				case "RESOURCE_OBSERVATION_UNAVAILABLE", "PREPARATION_REJECTED":
+					if (intent["api"] == "deleteStorageIscsiAcl" && intent["resourceid"] != nil) ||
+						intent["api"] == "createStorageIscsiAcl" || intent["api"] == "createStorageSmbShare" {
+						return errSharedPreparationRechecked
+					}
+				}
+			}
+			switch code {
+			case "PREPARATION_REJECTED", "RESOURCE_OBSERVATION_UNAVAILABLE", "PREPARATION_INTERRUPTED":
+				return fmt.Errorf("Mold request %s was not applied (%s); inspect configuration history before retrying", request, code)
 			}
 			return cause
 		case "COMMITTED":
@@ -303,19 +318,23 @@ func (c *client) configureOnce(ctx context.Context, instance, key, api string, a
 		args["impactack"] = observation.Fingerprint
 	}
 
-	if err := c.sharedJob(ctx, api, args); err != nil {
+	// Use a bounded, deterministic chain. Each successor requires a new
+	// non-application receipt and READY preflight at the unchanged revision.
+	for attempt := 0; ; attempt++ {
+		err := c.sharedJob(ctx, api, args)
+		if err == nil {
+			return nil
+		}
 		request := args["requestid"].(string)
 		observed := c.observeSharedWrite(ctx, instance, request, intent, observation.Revision, err)
 		if !errors.Is(observed, errSharedPreparationRechecked) {
 			return observed
 		}
-		// One deterministic successor after confirmed non-application and a fresh READY preflight.
-		args["requestid"] = requestUUID(request + ":rechecked")
-		if retryErr := c.sharedJob(ctx, api, args); retryErr != nil {
-			return c.observeSharedWrite(ctx, instance, args["requestid"].(string), intent, observation.Revision, retryErr)
+		if attempt >= 2 {
+			return fmt.Errorf("Mold %s request %s was not applied after rechecks; inspect configuration history", api, request)
 		}
+		args["requestid"] = requestUUID(request + ":rechecked")
 	}
-	return nil
 }
 
 func (c *client) clusterForSharedFS(ctx context.Context, networkID string) (sharedReply, error) {
