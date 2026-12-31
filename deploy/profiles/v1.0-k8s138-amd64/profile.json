@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "apiSignature": "HmacSHA256",
+  "driverImage": "ghcr.io/ablecloud-team/ablestack-kubernetes-csi@sha256:35a49c0b2946abf0107ad2c78b82585e01c2a19d43b39eff067741edcd691969",
+  "binarySource": "30b4e17d679a7cef712958c31301eab47e7e72ab",
+  "sdk": {
+    "module": "github.com/ablecloud-team/ablestack-mold-go/v2",
+    "version": "v2.19.2-mold.1",
+    "source": "06c94ac6637fe03b795cef10ba1afde1d1e8ef8c"
+  },
+  "qualification": "iso-runtime-candidate",
+  "files": {
+    "manifest.yaml": "a2f906690bd36e2091479c6af70dfcccc5060a2d539d5e5b9dabb6eb6db62884",
+    "snapshot-crds.yaml": "d27e8aff5361dc85a4e5e09ea65194f54f4a567c2a50698a939bcf0149a4b841"
+  },
+  "images": {
+    "ghcr.io/cloudstack/cloudstack-csi-driver:main": "ghcr.io/ablecloud-team/ablestack-kubernetes-csi@sha256:35a49c0b2946abf0107ad2c78b82585e01c2a19d43b39eff067741edcd691969",
+    "registry.k8s.io/sig-storage/csi-provisioner:v5.0.1": "registry.k8s.io/sig-storage/csi-provisioner@sha256:94add3feccf10c5191059f338e51d3a1f3ef5012e4e37ea8bd28c1a8d3d393eb",
+    "registry.k8s.io/sig-storage/csi-attacher:v4.6.1": "registry.k8s.io/sig-storage/csi-attacher@sha256:a70202a7cb71dd692c4299514951ead0485345bf64d9381a09f06490d39ebf43",
+    "registry.k8s.io/sig-storage/csi-resizer:v1.11.1": "registry.k8s.io/sig-storage/csi-resizer@sha256:d435d5bb8637f4c0229c5eb5ce515f0718ee5dc55a49128a163f40b2a497af73",
+    "registry.k8s.io/sig-storage/csi-snapshotter:v6.3.0": "registry.k8s.io/sig-storage/csi-snapshotter@sha256:50fad70a18f85ce6994ede08c383414252249f9c65a7dfc572f1eeb0c053303e",
+    "registry.k8s.io/sig-storage/snapshot-controller:v6.3.0": "registry.k8s.io/sig-storage/snapshot-controller@sha256:02b3cb265fb3aa1568a3d727d409a3d0b2f84224f6b42660bc75a0928c08538e",
+    "registry.k8s.io/sig-storage/livenessprobe:v2.12.0": "registry.k8s.io/sig-storage/livenessprobe@sha256:9fd908d3729d6653017614c77ca29d18f5a607ba568fd4974f8daae81a965cfa",
+    "registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.10.1": "registry.k8s.io/sig-storage/csi-node-driver-registrar@sha256:bf2dc90ad453963c1006d10c36eb4fd3f4e2811d8e9df003c80c4fa4b69663db"
+  },
+  "kubernetesMinors": [
+    "1.38"
+  ],
+  "sourceRepository": "ablecloud-team/ablestack-kubernetes-csi",
+  "buildRun": "https://github.com/ablecloud-team/ablestack-kubernetes-csi/actions/runs/52941496620",
+  "driverVersion": "v1.0"
+}
