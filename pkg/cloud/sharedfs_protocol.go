@@ -282,11 +282,12 @@ func (c *client) PublishSharedFS(ctx context.Context, ref SharedFSReference, nod
 	if err != nil {
 		return nil, err
 	}
-	// A share row is allocated before the file path and ACL are committed.
-	// Do not send clients to a partially configured endpoint.
-	if svc.protocol == SharedFSNFS || svc.protocol == SharedFSSMB {
-		if resource.text("state") != sharedReady || resource.text("pathstatus") != "VERIFIED" {
-			return nil, fmt.Errorf("SharedFS %s share %s awaits Ready state and VERIFIED DATA path in Mold; check configuration history before retrying the same PVC", svc.protocol, resource.text("id"))
+	// A deferred NFS export is not published until the first scoped ACL.
+	// Only allow that transition for the same DATA and export identity.
+	deferred := svc.protocol == SharedFSNFS && resource.text("state") == "Allocated" && resource.text("id") != ""
+	if !deferred && (svc.protocol == SharedFSNFS || svc.protocol == SharedFSSMB) {
+		if err := verifyPublishedShare(svc, resource); err != nil {
+			return nil, err
 		}
 	}
 	api := protocols[svc.protocol]
@@ -309,8 +310,28 @@ func (c *client) PublishSharedFS(ctx context.Context, ref SharedFSReference, nod
 	if err := c.grantSharedAccess(ctx, svc, resource.text("id"), sharedPrincipal(svc.protocol, nodeID, nodeIP), secrets); err != nil {
 		return nil, err
 	}
+	if deferred {
+		published, err := c.sharedResource(ctx, svc)
+		if err != nil {
+			return nil, err
+		}
+		if published.text("id") != resource.text("id") {
+			return nil, errors.New("SharedFS NFS export changed during ACL activation; check ownership in Mold")
+		}
+		if err := verifyPublishedShare(svc, published); err != nil {
+			return nil, err
+		}
+	}
 
 	return receipt, nil
+}
+
+func verifyPublishedShare(svc *sharedService, resource sharedReply) error {
+	if resource.text("state") != sharedReady || resource.text("pathstatus") != "VERIFIED" {
+		return fmt.Errorf("SharedFS %s share %s awaits Ready state and VERIFIED DATA path in Mold; check configuration history before retrying the same PVC", svc.protocol, resource.text("id"))
+	}
+
+	return nil
 }
 
 func (c *client) UnpublishSharedFS(ctx context.Context, ref SharedFSReference, nodeID string) error {

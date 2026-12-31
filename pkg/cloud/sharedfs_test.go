@@ -63,7 +63,11 @@ func TestSharedFSActivationReusesBackingData(t *testing.T) {
 			enabled = true
 		case "listStorageNfsExports":
 			if created {
-				row("storagenfsexport", map[string]interface{}{"id": "export", "name": "pvc-data", "volumeid": "data", "state": sharedReady, "pathstatus": "VERIFIED"})
+				state, path := "Allocated", ""
+				if acl {
+					state, path = sharedReady, "VERIFIED"
+				}
+				row("storagenfsexport", map[string]interface{}{"id": "export", "name": "pvc-data", "volumeid": "data", "state": state, "pathstatus": path})
 			}
 		case "createStorageNfsExport":
 			if r.FormValue("volumeid") != "data" || r.FormValue("importmode") != "MOUNT_EXISTING" {
