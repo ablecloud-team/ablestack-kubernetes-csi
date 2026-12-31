@@ -199,6 +199,20 @@ func waitSharedWriter(ctx context.Context, attempt int) error {
 }
 
 // Query only the operation bound to this mutation. Never resubmit an ambiguous write here.
+// Only a specific ACL selected by Unpublish may be retried after Mold
+// confirms non-application at the same revision. Never retry parent deletion.
+func retryableSharedACLRemoval(intent sharedArgs) bool {
+	id, ok := intent["resourceid"].(string)
+	if !ok || id == "" {
+		return false
+	}
+	switch intent["api"] {
+	case "deleteStorageIscsiAcl", "deleteStorageNfsAcl", "deleteStorageNvmeOfHostAcl":
+		return true
+	}
+	return false
+}
+
 func (c *client) observeSharedWrite(ctx context.Context, instance, request string, intent sharedArgs, revision int64, cause error) error {
 	query := maps.Clone(intent)
 	query["previousrequestid"] = request
@@ -241,7 +255,7 @@ func (c *client) observeSharedWrite(ctx context.Context, instance, request strin
 					}
 					return errSharedPreparationRechecked
 				case "RESOURCE_OBSERVATION_UNAVAILABLE", "PREPARATION_REJECTED":
-					if (intent["api"] == "deleteStorageIscsiAcl" && intent["resourceid"] != nil) ||
+					if retryableSharedACLRemoval(intent) ||
 						intent["api"] == "createStorageIscsiAcl" || intent["api"] == "createStorageSmbShare" {
 						return errSharedPreparationRechecked
 					}
