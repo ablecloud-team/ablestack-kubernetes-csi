@@ -24,6 +24,7 @@ def digest(path):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument('--version', required=True)
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--image', required=True)
     parser.add_argument('--source', required=True)
@@ -58,7 +59,7 @@ def main():
     shutil.copy2(root/'snapshot-crds.yaml', out/'snapshot-crds.yaml')
     profile.update(driverImage=args.image, binarySource=args.source,
                    sdk=dict(module=SDK, version=SDK_VERSION, source=SDK_SOURCE),
-                   qualification='europa-gfs2-representative-runtime-and-official-sdk-build',
+                   qualification='official-sdk-build', driverVersion=args.version,
                    sourceRepository=args.repository, buildRun=args.run_url)
     profile['images'] = {key: args.image if value == old else value for key, value in profile['images'].items()}
     profile['files'] = {name: digest(out/name) for name in profile['files']}
@@ -78,8 +79,12 @@ def main():
         (out/(command+'-buildinfo.txt')).write_text(build_info)
     version = json.loads(subprocess.check_output(['bin/cloudstack-csi-driver', '--version'], text=True))
     (out/'driver-version.json').write_text(json.dumps(version, indent=2)+'\n')
-    if args.source not in json.dumps(version):
-        raise SystemExit('Driver version must identify the exact build commit')
+    if not re.fullmatch(r'v[0-9]+\.[0-9]+(?:\.[0-9]+)?', args.version):
+        raise SystemExit('Invalid release version')
+    if version != json.loads((out/'image-version.json').read_text()):
+        raise SystemExit('Image and standalone driver versions differ')
+    if version['gitCommit'] != args.source or version['driverVersion'] != args.version:
+        raise SystemExit('Release version or source mismatch')
     (out/'go-modules.txt').write_text(modules)
     (out/'image-digest.txt').write_text(args.image+'\n')
     for name in ['LICENSE', 'NOTICE']:
@@ -88,8 +93,8 @@ def main():
                       sourceSHA=args.source, buildRun=args.run_url, architecture='linux/amd64',
                       apiSignature='HmacSHA256', driverImage=args.image, sdk=profile['sdk'],
                       qualification=profile['qualification'],
-                      qualificationEvidence='https://github.com/ablecloud-team/ablestack-cloud/blob/c169d9a203f49ce07e038297873bc3c24cd8ffb4/docs/operations/kubernetes-lifecycle/qualification-20261007.md',
-                      qualificationScope='Europa 31 KVM/GFS2 Primary representative CSI runtime: 1.34.12, 1.35.9, 1.36.5, 1.37.1. Official SDK content equals the tested SDK; this rebuild is not a new six-patch runtime deployment.')
+                      driverVersion=args.version,
+                      qualificationScope='Build checks only. See release notes for runtime evidence.')
     (out/'provenance.json').write_text(json.dumps(provenance, indent=2)+'\n')
     (out/'SHA256SUMS').write_text(''.join(f'{digest(p)}  {p.name}\n' for p in sorted(out.iterdir()) if p.is_file() and p.name != 'SHA256SUMS'))
     print('Official SDK binaries, eight digest locks, profile and release checksums verified')

@@ -11,7 +11,7 @@ PKG=github.com/ablecloud-team/ablestack-kubernetes-csi
 #
 # Beware that tags may also be missing in shallow clones as done by
 # some CI systems (like TravisCI, which pulls only 50 commits).
-REV=$(shell git describe --long --tags --match='v*' --dirty 2>/dev/null || git rev-list -n1 HEAD)
+REV?=$(shell git describe --tags --match='v*' --dirty 2>/dev/null || git rev-list -n1 HEAD)
 GIT_COMMIT?=$(shell git rev-parse HEAD)
 BUILD_DATE?=$(shell date -u -Iseconds)
 
@@ -42,7 +42,7 @@ $(CMDS:%=build-%): build-%:
 .PHONY: container-%
 $(CMDS:%=container-%): container-%: build-%
 	$(DOCKER) build -f ./cmd/$*/Dockerfile -t $*:latest \
-		--label org.opencontainers.image.revision=$(REV) .
+		--label org.opencontainers.image.revision=$(GIT_COMMIT) --label org.opencontainers.image.version=$(REV) .
 
 .PHONY: test
 test:

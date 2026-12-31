@@ -20,7 +20,7 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -ldflags "${LDFLAGS}" -o cloudstack-csi-driver ./cmd/cloudstack-csi-driver
 
-FROM alpine:3.21
+FROM alpine:3.21 AS runtime
 
 LABEL \
     org.opencontainers.image.description="CloudStack CSI driver" \
@@ -44,5 +44,11 @@ RUN apk add --no-cache \
     # Provides udevadm for device path detection \
     udev
 
-COPY --from=builder /workspace/cloudstack-csi-driver /cloudstack-csi-driver
 ENTRYPOINT ["/cloudstack-csi-driver"]
+
+# Package the tested executable without recompiling it.
+FROM runtime AS release
+COPY bin/cloudstack-csi-driver /cloudstack-csi-driver
+
+FROM runtime AS development
+COPY --from=builder /workspace/cloudstack-csi-driver /cloudstack-csi-driver
