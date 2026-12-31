@@ -198,7 +198,6 @@ func waitSharedWriter(ctx context.Context, attempt int) error {
 	}
 }
 
-// Query only the operation bound to this mutation. Never resubmit an ambiguous write here.
 // Only a specific ACL selected by Unpublish may be retried after Mold
 // confirms non-application at the same revision. Never retry parent deletion.
 func retryableSharedACLRemoval(intent sharedArgs) bool {
@@ -213,6 +212,7 @@ func retryableSharedACLRemoval(intent sharedArgs) bool {
 	return false
 }
 
+// Query only the operation bound to this mutation. Never resubmit an ambiguous write here.
 func (c *client) observeSharedWrite(ctx context.Context, instance, request string, intent sharedArgs, revision int64, cause error) error {
 	query := maps.Clone(intent)
 	query["previousrequestid"] = request
@@ -460,6 +460,13 @@ func sharedDataName(clusterID, pvcID string) string {
 func (c *client) createSharedDataVolume(ctx context.Context, req SharedFSRequest, cluster sharedReply) (*SharedFSVolume, error) {
 	svc, err := c.sharedService(ctx, req.ExistingSharedFSID)
 	if err != nil {
+		// Mold deliberately returns the same authorization response for a
+		// missing cluster/source approval and an invalid request signature.
+		for _, code := range []string{"401", "403"} {
+			if strings.Contains(err.Error(), "CloudStack API error "+code+" (") {
+				return nil, fmt.Errorf("Mold %s: check cluster/SharedFS pair in kubernetes.csi.sharedfs.approved.sources, network and CSI credentials", code)
+			}
+		}
 		return nil, err
 	}
 	if svc.network != req.NetworkID {
