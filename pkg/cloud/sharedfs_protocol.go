@@ -282,6 +282,13 @@ func (c *client) PublishSharedFS(ctx context.Context, ref SharedFSReference, nod
 	if err != nil {
 		return nil, err
 	}
+	// A share row is allocated before the file path and ACL are committed.
+	// Do not send clients to a partially configured endpoint.
+	if svc.protocol == SharedFSNFS || svc.protocol == SharedFSSMB {
+		if resource.text("state") != sharedReady || resource.text("pathstatus") != "VERIFIED" {
+			return nil, fmt.Errorf("SharedFS %s share %s awaits Ready state and VERIFIED DATA path in Mold; check configuration history before retrying the same PVC", svc.protocol, resource.text("id"))
+		}
+	}
 	api := protocols[svc.protocol]
 	receipt := &SharedFSPublish{Server: svc.ip, Port: api.port, DeviceID: svc.dataID}
 	if svc.protocol == SharedFSNFS || svc.protocol == SharedFSSMB {
